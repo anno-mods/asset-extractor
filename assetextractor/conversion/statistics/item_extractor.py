@@ -34,12 +34,17 @@ class ItemExtractor:
         self.assets = assets
         self.texts = assets.texts
         self.texts.converter = StandardTextConverter(language)
+        self.language = language.lower()
 
         # Initialize all dependencies
         self.quest_tracker = QuestTracker(assets, self.texts)
         self.source_tracker = ItemSourceTracker(assets, self.texts, self.quest_tracker)
         self.boost_parser = BoostConditionParser(assets, self.texts)
         self.dlc_label_map = self._build_dlc_label_map()
+        ui_cache = assets.properties.ui_text_cache
+        self.ship_text_replacements: dict[str, str] = (
+            ui_cache.ship_recruitment_replacements(self.language) if ui_cache is not None else {}
+        )
 
     def _build_dlc_label_map(self) -> dict[int, str]:
         """Map each DLC asset GUID to a short label like 'DLC01'.
@@ -160,11 +165,11 @@ class ItemExtractor:
                         pass
 
                     # Get targets (with pool name prepending)
+                    target_guids: list[int] = []
                     try:
                         targets = asset.find("Effect.Targets")
 
                         if isinstance(targets, ListAttribute):
-                            target_guids: list[int] = []
                             pool_name = None
                             for target in targets:
                                 pool = target.find_ref("GUID")
@@ -211,6 +216,12 @@ class ItemExtractor:
                         except Exception:
                             pass
 
+                    # RecruitmentUpgrade buffs use the troop wording; items that only target shipyards need the ship text
+                    if self._targets_only_shipyards(target_guids):
+                        for field in ("buffs", "boost_buffs"):
+                            for troop, ship in self.ship_text_replacements.items():
+                                item[field] = str(item[field]).replace(troop, ship)
+
                     # Get sources
                     if is_hall_of_fame:
                         hall_of_fame_text_id = SOURCE_TEXT_IDS["hall_of_fame"]
@@ -236,6 +247,18 @@ class ItemExtractor:
 
         print(f"Extracted {len(items_data)} items (skipped {skipped_count} items with no references)")
         return items_data
+
+    def _targets_only_shipyards(self, target_guids: list[int]) -> bool:
+        """True if all targets are recruitment buildings that recruit ships (not land units)."""
+        if not target_guids:
+            return False
+        for guid in target_guids:
+            target = self.assets[guid]
+            # The nested IsLandUnitRecruitment flag is not reachable via a simple path; shipyards are
+            # the RecruitmentBuilding assets with "Shipyard" in their name (barracks, workshops differ).
+            if target is None or target.template.name != "RecruitmentBuilding" or "Shipyard" not in target.name:
+                return False
+        return True
 
     def _get_target_names(self, target_guids: list[int]) -> str:
         """Convert list of target GUIDs to comma-separated names.

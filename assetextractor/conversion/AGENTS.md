@@ -35,6 +35,11 @@ The calculator notebook (`assetextractor/conversion/calculator/conversion_calcul
 - **Cell `62e20e5a`**: Builds `dlc_unlock_map` and defines `get_unlocks(asset)`
 - **Cells 16–50**: Output sections (`fertilities`, `needs`, `products`, `factories`, `buildingBuffs`, `effects`, `techs`, `items`); two cells inserted after the `effects` cell (`aa99b634`) — `mythical0items01` and `mythical0needs01` — derive `source: "mythical-item"` effect entries from every `Item.Rarity=="Mythic"`/`Item.Allocation=="Villa"` item with an island-wide (`EffectScope=="ObjectsInArea"`) `MythicEffect` referencing a `relevant_buffs` buff (no hardcoded GUID list, so new DLC items are picked up automatically), and inject matching `residenceBuildings[].needsList[]` entries (with `requiresItem` gating) for any of those buffs' `additionalNeedsDemand`
 
+- **Cell `villa0helpers01`** (before `buildingBuffs`): derives `forced_buffs` (buffs exported regardless of the production-relevance rule) for villa items with a consumption/residents effect (own, boost, nested functional effect, or heroic effect that reaches residences), all heroic effects (`Item.MythicEffect`, exported as `items[].heroicEffect` + `source: "mythical-item"`), patron-wonder effects (`source: "patron-wonder"`) and `always_export_items` (six area items from saves). Also defines `need_attributes`, `functional_effect`, `attribute_amounts` (new buff fields `needAttributes`, `functionalEffect`, `attributes`) and `effect_sources` (`sourceGuids` = emitting buildings, `sourceTypes` = other kinds on every effect).
+- **Cell `public0services01`**: `publicServices` array — every building with `PublicService.PublicServiceEffect` (39): `providedNeeds`, `populationLevel` (`AttributeProvider.Population`), `radius` (`EffectSource.<scope>`), `attributeEffects`, `regions`.
+- Heroic effects whose buffs are `AreaBuff` assets (trade-reward items, no target) are not exported; items naming them get no `heroicEffect`.
+- Acceptance check for this data: `uv run python -m assetextractor.conversion.calculator.test_residence_items [params.js]` (see `docs/handoff-residence-items.md`).
+
 Run the notebook top-to-bottom to regenerate `params.js` after any changes to extraction logic or game data.
 
 ---

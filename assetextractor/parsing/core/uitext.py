@@ -20,11 +20,11 @@ from assetextractor.parsing.core.attributes import (
     ReferenceAttribute,
     TextAttribute,
 )
+from assetextractor.parsing.core.texts import Text
 
 if t.TYPE_CHECKING:
     from assetextractor.parsing.core.assets import Asset, AssetCache
     from assetextractor.parsing.core.common import NamedElement
-    from assetextractor.parsing.core.texts import Text
 
 logger = logging.getLogger("parsing.uitext")
 
@@ -599,6 +599,7 @@ class UITextCache:
             # ResidenceUpgrade - NeedProvided has special text
             ("Residence", "NeedProvidedNeedAttributes"): "BuffAdditionalNeedAttributes",
             ("Residence", "ProvidedNeedUpgrade"): "BuffResidenceProvidedNeedText",
+            ("Residence", "GoodConsumption"): "BuffConsumptionModifier",
             # MovementUpgrade - all map to BuffSpeed
             ("Movement", "BaseSpeed"): "BuffSpeed",
             ("Movement", "ReduceCargoImpact"): "BuffReduceSpeedImpactOfWeight",
@@ -1564,6 +1565,57 @@ class UITextCache:
 
         return str(value)
 
+    def ship_recruitment_replacements(self, language: str = "english") -> dict[str, str]:
+        """Map the troop RecruitmentText of BuffConstructionCost/Speed to the shipyard text.
+
+        RecruitmentUpgrade buffs always resolve to the troop wording, which is wrong for items that
+        target shipyards. Returns {troop text: ship text} for the given language.
+        """
+        replacements: dict[str, str] = {}
+        for buff_type in ("BuffConstructionCost", "BuffConstructionSpeed"):
+            info = self.buff_text_structs.get(buff_type)
+            if info is None:
+                continue
+            troop_attr = info["struct"].find("RecruitmentText")
+            ship_attr = info["struct"].find("ShipyardText")
+            troop = troop_attr() if troop_attr is not None else None
+            ship = ship_attr() if ship_attr is not None else None
+            if isinstance(troop, Text) and isinstance(ship, Text):
+                replacements[troop.values[language]] = ship.values[language]
+        return replacements
+
+    def _create_buff_ui_good_consumption(
+        self, buff_struct: t.Any, icon_obj: FileNameAttribute | None, list_attr: ListAttribute
+    ) -> list[BuffUI] | None:
+        """Create BuffUI entries for ResidenceUpgrade.GoodConsumptionUpgrade.
+
+        The game only has the generic "Consumption" text (BuffConsumptionModifier), so the
+        name of the affected good is prepended per language, e.g. "Bread Consumption: -30%".
+        """
+        text_attr = buff_struct.find("Text") if isinstance(buff_struct, DictAttribute) else None
+        base_text = text_attr() if text_attr is not None else None
+        if not isinstance(base_text, Text):
+            return None
+
+        result: list[BuffUI] = []
+        for item in list_attr:
+            try:
+                product = item.find_ref("ProvidedNeedProduct")
+                amount = item.find_value("AmountInPercent")
+                if product is None or product.text is None or not isinstance(amount, int | float) or amount == 0:
+                    continue
+
+                combined = Text(base_text.node, base_text.cache)  # pyright: ignore[reportUnknownMemberType]
+                for language, consumption in base_text.values.items():
+                    good = product.text.values.get(language, product.text.values["english"])
+                    combined.values[language] = f"{good} {consumption}"
+
+                result.append(BuffUI(icon=icon_obj, text=combined, value=self._format_value(amount, percental=True)))
+            except Exception as e:
+                logger.debug(f"Failed to format GoodConsumptionUpgrade item: {e}")
+
+        return result if result else None
+
     def create_buff_ui_list(self, property_name: str, attr_name: str, list_attr: ListAttribute) -> list[BuffUI] | None:
         """Create BuffUI objects for ListAttribute items.
 
@@ -1605,6 +1657,9 @@ class UITextCache:
         except Exception:
             # Icon lookup failed, continue without icon
             pass
+
+        if attr_name == "GoodConsumptionUpgrade":
+            return self._create_buff_ui_good_consumption(buff_struct, default_icon_obj, list_attr)
 
         for item in list_attr:
             # Format text for this specific item
