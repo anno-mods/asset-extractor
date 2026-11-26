@@ -1891,7 +1891,7 @@ class AttributeFactory:
                 return ReferenceAttribute(node, parent, value_definition, is_variable, cache)
             case "Quest":
                 return QuestAttribute(node, parent, value_definition, cache)
-            case "FileName":
+            case "FileName" | "RdaFolder":  # RdaFolder: folder path inside the RDA archives
                 return FileNameAttribute(node, parent, value_definition, cache)
             case "Property" | "Struct" | "Array":
                 return DictAttribute(node, parent, value_definition, cache)
