@@ -25,4 +25,6 @@ uv run pytest -k <expr>
 uv run pytest -m <mark>  # markers: buff_ui, pool, mapping, ...
 ```
 
+Never run the whole test suite in parallel (`pytest -n ...`): every xdist worker loads its own `AssetCache`, which fills the system memory. Run tests serially, and prefer selecting the files affected by a change.
+
 See `docs/development.md` for the full command list.
