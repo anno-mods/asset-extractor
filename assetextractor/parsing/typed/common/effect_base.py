@@ -87,7 +87,7 @@ class AssetWithEffect(Asset):
         out: List[TargetKey] = []
         for entry in cast("ListAttribute", self.find("Effect.Targets")):
             target = entry.find_ref("GUID")
-            if isinstance(target, (AssetPoolBase, AssetFactoryBase, AssetBuildingBase)):
+            if isinstance(target, (AssetPoolBase, AssetFactoryBase, AssetBuildingBase)) and target not in out:
                 out.append(target)
         return out
 
