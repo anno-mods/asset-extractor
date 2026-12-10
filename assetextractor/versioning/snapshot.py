@@ -154,14 +154,13 @@ def create_snapshot(
 
             # Get previous version (if exists)
             previous_version = db.get_latest_version_before(version_id)
-            previous_guids = set[int]()
             previous_hashes: dict[int, str] = {}
 
             if previous_version:
-                previous_guids = db.get_asset_guids_in_version(previous_version.id)
-                # Build previous hash lookup for conditional inserts
-                prev_asset_versions = db.get_asset_versions(previous_version.id)
-                for guid, data in prev_asset_versions.items():
+                # asset_versions only holds changes, so the previous state must include
+                # the unchanged assets carried over from older versions
+                previous_assets = db.get_all_assets_in_version(previous_version.id)
+                for guid, data in previous_assets.items():
                     previous_hashes[guid] = data["hash"]
                 print(f"  Loaded {len(previous_hashes):,} hashes from previous version")
 
@@ -189,7 +188,7 @@ def create_snapshot(
                     # Existing asset - check if it was deleted and now re-added
                     if existing_asset.version_deleted is not None:
                         # Asset was deleted, now re-added
-                        db.update_asset(guid, version_deleted=None)
+                        db.restore_asset(guid)
 
                 # CONDITIONAL INSERT: Only insert if hash changed or asset is new
                 prev_hash = previous_hashes.get(guid)
@@ -210,7 +209,7 @@ def create_snapshot(
 
             # Mark deleted assets (if there's a previous version)
             if previous_version:
-                deleted_guids = previous_guids - current_guids
+                deleted_guids = previous_hashes.keys() - current_guids
 
                 for guid in deleted_guids:
                     db.update_asset(guid, version_deleted=version_id)

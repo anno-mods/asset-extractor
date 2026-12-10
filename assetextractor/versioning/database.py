@@ -407,6 +407,15 @@ class VersionDatabase:
         cursor = self.conn.cursor()
         cursor.execute(f"UPDATE assets SET {set_clause} WHERE guid = ?", values)
 
+    def restore_asset(self, guid: int) -> None:
+        """
+        Clear the deletion mark of an asset that exists again.
+
+        Args:
+            guid: Asset GUID
+        """
+        self.conn.execute("UPDATE assets SET version_deleted = NULL WHERE guid = ?", (guid,))
+
     def get_asset(self, guid: int) -> Asset | None:
         """
         Get asset by GUID.
@@ -628,9 +637,9 @@ class VersionDatabase:
             stats["added"] = version.asset_count
             return stats
 
-        # Get asset versions for current and previous version
-        current_assets = self.get_asset_versions(version_id)
-        previous_assets = self.get_asset_versions(previous_version.id)
+        # Compare full states; asset_versions alone only holds the changes
+        current_assets = self.get_all_assets_in_version(version_id)
+        previous_assets = self.get_all_assets_in_version(previous_version.id)
 
         current_guids = set(current_assets.keys())
         previous_guids = set(previous_assets.keys())
