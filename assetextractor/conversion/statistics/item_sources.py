@@ -11,7 +11,17 @@ from assetextractor.parsing.core.texts import TextCache
 QUEST_REWARD_ACTIONS = ("ActionAddGoodsToItemContainer", "ActionAddItemToMetaStorage")
 
 # Source types shown in the CSV; achievement, function and trigger references are not real sources
-DISPLAYED_SOURCE_TYPES = ("selling", "contracts", "research", "quest", "drops", "festival", "subjugated", "colosseum")
+DISPLAYED_SOURCE_TYPES = (
+    "selling",
+    "contracts",
+    "research",
+    "quest",
+    "drops",
+    "festival",
+    "subjugated",
+    "colosseum",
+    "honoured_guests",
+)
 
 # "Asset Pool All HoF Specialists", referenced by StatisticsMenu.HallOfFame.BackupOfflinePool
 HALL_OF_FAME_POOL_GUID = 182615
@@ -57,6 +67,7 @@ class ItemSourceTracker:
             "trigger": [],
             "subjugated": [],
             "colosseum": [],
+            "honoured_guests": [],
         }
 
         # Find pool-based sources (pass sources dict to preserve quest deduplication within pool sources)
@@ -194,6 +205,9 @@ class ItemSourceTracker:
                             guid=source.guid, name=get_source_display_name(source, self.texts), probability=ref.weight
                         )
                     )
+
+                elif template == "VisitorsFeature":
+                    sources["honoured_guests"].append(SourceDict(name=None, guid=source.guid))
 
                 elif template == "Function":
                     sources["function"].append(

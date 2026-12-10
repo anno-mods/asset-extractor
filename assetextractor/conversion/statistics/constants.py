@@ -18,6 +18,7 @@ SOURCE_TEXT_IDS = {
     "no_patron": -6910831837642126966,  # "No patron god selected on this island"
     "colosseum": -6904343816604170694,  # "Colosseum" (monument event)
     "in_storage": -6915287623296488680,  # "In Storage"
+    "honoured_guests": -6913992542408239128,  # "Honoured Guests"
 }
 
 # Comparison operators for boost conditions

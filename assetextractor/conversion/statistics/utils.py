@@ -224,6 +224,7 @@ def format_source_for_csv(
         "hall_of_fame": "Hall of Fame",
         "subjugated": "Subjugated Into Specialist",
         "colosseum": "Colosseum",
+        "honoured_guests": "Honoured Guests",
     }
 
     text_id = SOURCE_TEXT_IDS.get(source_type, None)
@@ -271,6 +272,7 @@ def format_all_sources_csv(sources: t.Dict[str, t.List[SourceType]], texts: Text
         "hall_of_fame",
         "subjugated",
         "colosseum",
+        "honoured_guests",
         "selling",
         "contracts",
         "research",

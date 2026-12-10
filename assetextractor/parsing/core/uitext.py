@@ -605,6 +605,8 @@ class UITextCache:
             ("Movement", "ReduceCargoImpact"): "BuffReduceSpeedImpactOfWeight",
             ("Movement", "ReduceDamageImpact"): "BuffReduceSpeedImpactOfDamage",
             ("Movement", "ReduceNegativeWindImpact"): "BuffReduceNegativeSpeedImpactOfWind",
+            ("Movement", "ReduceNegativeRiverCurrentImpact"): "BuffReduceNegativeSpeedImpactOfRiverCurrent",
+            ("Movement", "ReducePositiveRiverCurrentImpact"): "BuffReducePositiveSpeedImpactOfRiverCurrent",
             # RepairCraneUpgrade
             ("RepairCrane", "HealPerMinute"): "BuffHealRate",
             # WorkforceModifier - all uses target residences (workforce provided, not needed)
@@ -1409,7 +1411,12 @@ class UITextCache:
         ):
             percental = True
 
-        if attr_name == "BuffReduceCargoImpactUpgrade" or attr_name == "BuffReduceDamageImpactUpgrade":
+        # The data stores how much an impact is reduced, the UI shows it as a negative percentage
+        if attr_name in (
+            "BuffReduceCargoImpactUpgrade",
+            "BuffReduceDamageImpactUpgrade",
+            "BuffReduceNegativeRiverCurrentImpactUpgrade",
+        ):
             percental = True
             value *= -1
 
