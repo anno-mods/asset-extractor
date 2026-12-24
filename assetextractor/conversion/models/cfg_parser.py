@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -233,23 +234,35 @@ def parse_material_node(mat_node: etree._Element) -> MaterialDef:
     )
 
 
+_PRP_LOCK_GUARD = threading.Lock()
+_PRP_PATH_LOCKS: dict[str, threading.Lock] = {}
+
+
 def _decode_prp_to_xml(prp_path: Path, filedb_reader: Path | None) -> Path | None:
-    """Decode a binary FileDB .prp file into an .xml sibling via FileDBReader."""
+    """Decode a binary FileDB .prp file into an .xml sibling via FileDBReader (thread-safe)."""
     xml_path = prp_path.with_suffix(".xml")
-    if xml_path.exists():
-        return xml_path
-    if filedb_reader is None or not filedb_reader.exists() or not prp_path.exists():
-        return None
-    try:
-        subprocess.run(
-            [str(filedb_reader), "fctohex", "-d", "-y", "-f", str(prp_path)],
-            check=True,
-            capture_output=True,
-            timeout=30,
-        )
-        return xml_path if xml_path.exists() else None
-    except (subprocess.SubprocessError, OSError):
-        return None
+    key = prp_path.resolve().as_posix().lower()
+    with _PRP_LOCK_GUARD:
+        lock = _PRP_PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PRP_PATH_LOCKS[key] = lock
+
+    with lock:
+        if xml_path.exists():
+            return xml_path
+        if filedb_reader is None or not filedb_reader.exists() or not prp_path.exists():
+            return None
+        try:
+            subprocess.run(
+                [str(filedb_reader), "fctohex", "-d", "-y", "-f", str(prp_path)],
+                check=True,
+                capture_output=True,
+                timeout=30,
+            )
+            return xml_path if xml_path.exists() else None
+        except (subprocess.SubprocessError, OSError):
+            return None
 
 
 def parse_xml_file(path: Path) -> etree._Element | None:
@@ -276,6 +289,8 @@ def _parse_cfg_recursive(
     stack: frozenset[str],
     depth: int,
     max_depth: int,
+    xml_cache: dict[Path, etree._Element | None] | None = None,
+    xml_lock: threading.Lock | None = None,
 ) -> None:
     if depth > max_depth:
         return
@@ -289,7 +304,7 @@ def _parse_cfg_recursive(
         return
     next_stack = stack | {rel_cfg}
 
-    root = parse_xml_file(cfg_abs_path)
+    root = _parse_xml_cached(cfg_abs_path, xml_cache, xml_lock)
     if root is None:
         return
 
@@ -337,6 +352,8 @@ def _parse_cfg_recursive(
                 stack=next_stack,
                 depth=depth + 1,
                 max_depth=max_depth,
+                xml_cache=xml_cache,
+                xml_lock=xml_lock,
             )
 
     # 3. Legacy PropContainers (.prp files, decoded via FileDBReader if present)
@@ -356,7 +373,7 @@ def _parse_cfg_recursive(
                 xml_path = _decode_prp_to_xml(prop_abs, filedb_reader)
                 if xml_path is None:
                     continue
-                prop_root = parse_xml_file(xml_path)
+                prop_root = _parse_xml_cached(xml_path, xml_cache, xml_lock)
                 if prop_root is None:
                     continue
                 prop_elem = prop_root.find("Prop")
@@ -378,6 +395,30 @@ def _parse_cfg_recursive(
                 )
 
 
+def _parse_xml_cached(
+    path: Path, xml_cache: dict[Path, etree._Element | None] | None, xml_lock: threading.Lock | None
+) -> etree._Element | None:
+    """Parse an XML file using an optional thread-safe cache keyed by resolved path."""
+    if xml_cache is None:
+        return parse_xml_file(path)
+
+    key = path.resolve()
+    if xml_lock is not None:
+        with xml_lock:
+            if key in xml_cache:
+                return xml_cache[key]
+    elif key in xml_cache:
+        return xml_cache[key]
+
+    parsed = parse_xml_file(path)
+    if xml_lock is not None:
+        with xml_lock:
+            xml_cache[key] = parsed
+    else:
+        xml_cache[key] = parsed
+    return parsed
+
+
 def parse_cfg_scene(
     cfg_path: Path,
     cache_path: Path,
@@ -385,6 +426,8 @@ def parse_cfg_scene(
     include_props: bool = True,
     filedb_reader: Path | None = None,
     max_depth: int = 8,
+    xml_cache: dict[Path, etree._Element | None] | None = None,
+    xml_lock: threading.Lock | None = None,
 ) -> SceneGraph:
     """Parse a building .cfg file recursively into a flattened :class:`SceneGraph`."""
     try:
@@ -403,5 +446,7 @@ def parse_cfg_scene(
         stack=frozenset(),
         depth=0,
         max_depth=max_depth,
+        xml_cache=xml_cache,
+        xml_lock=xml_lock,
     )
     return scene

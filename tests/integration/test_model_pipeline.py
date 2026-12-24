@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -16,12 +20,11 @@ from assetextractor.conversion.models.cfg_parser import (
     texture_dds_candidates,
 )
 from assetextractor.conversion.models.export_models import export_building_models
+from assetextractor.conversion.models.rdm_converter import RdmConverter
 from assetextractor.conversion.models.setup_tools import resolve_tool_paths
 from assetextractor.conversion.models.texture_converter import pack_normal_and_gloss, pack_orm_texture
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from assetextractor.extraction.utils import Config
     from assetextractor.parsing.core.assets import AssetCache
 
@@ -185,3 +188,129 @@ def test_export_bakery_glb_and_obj(assets: AssetCache, config: Config, tmp_path:
     ext_z = res.bounds_max[2] - res.bounds_min[2]
     assert 2.0 <= ext_x <= 7.0, f"Unexpected X extent for Bakery (4x5): {ext_x}"
     assert 2.0 <= ext_z <= 8.0, f"Unexpected Z extent for Bakery (4x5): {ext_z}"
+
+
+def test_parse_cfg_scene_xml_cache_reuse(tmp_path: Path) -> None:
+    """Verify shared xml_cache parses each referenced .cfg file only once."""
+    prop_dir = tmp_path / "data/base/graphics/props"
+    prop_dir.mkdir(parents=True)
+    prop_cfg = prop_dir / "shared.cfg"
+    prop_cfg.write_text(
+        "<Config><Models><Config><Name>shared</Name><FileName>data/base/graphics/props/shared.fbx</FileName></Config></Models></Config>",
+        encoding="utf-8",
+    )
+    xml_cache: dict[Path, Any] = {}
+    xml_lock = threading.Lock()
+
+    s1 = parse_cfg_scene(prop_cfg, tmp_path, xml_cache=xml_cache, xml_lock=xml_lock)
+    s2 = parse_cfg_scene(prop_cfg, tmp_path, xml_cache=xml_cache, xml_lock=xml_lock)
+    assert len(s1.meshes) == 1
+    assert len(s2.meshes) == 1
+    assert prop_cfg.resolve() in xml_cache
+    assert len(xml_cache) == 1
+
+
+def test_parallel_export_matches_sequential(assets: AssetCache, config: Config, tmp_path: Path) -> None:
+    """Export Bakery (3174) and Warehouse (3310) sequentially and in parallel, asserting parity."""
+    try:
+        resolve_tool_paths(config)
+    except FileNotFoundError:
+        pytest.skip("External 3D tools (rdm4-bin, texconv, FileDBReader) not installed")
+
+    seq_dir = tmp_path / "seq"
+    par_dir = tmp_path / "par"
+
+    seq_results, seq_stats = export_building_models(
+        assets,
+        config,
+        seq_dir,
+        export_format="glb",
+        max_tex_size=256,
+        include_props=True,
+        all_variations=False,
+        guids={3174, 3310},
+        skip_rda_extract=True,
+        workers=1,
+    )
+    par_results, par_stats = export_building_models(
+        assets,
+        config,
+        par_dir,
+        export_format="glb",
+        max_tex_size=256,
+        include_props=True,
+        all_variations=False,
+        guids={3174, 3310},
+        skip_rda_extract=True,
+        workers=2,
+    )
+
+    assert seq_stats["exported"] == 2 and seq_stats["failed"] == 0
+    assert par_stats["exported"] == 2 and par_stats["failed"] == 0
+    assert list(seq_results.keys()) == list(par_results.keys())
+
+    for key in seq_results:
+        seq_res = seq_results[key]
+        par_res = par_results[key]
+        assert par_res.mesh_count == seq_res.mesh_count
+        assert par_res.skipped_meshes == seq_res.skipped_meshes
+        assert par_res.glb_path is not None and par_res.glb_path.exists()
+        gltf: Any = GLTF2().load(str(par_res.glb_path))  # type: ignore[no-untyped-call]
+        assert gltf is not None and gltf.meshes and len(gltf.meshes) >= 1
+
+
+def test_rdm_converter_thread_safe_dedup(tmp_path: Path) -> None:
+    """Concurrent conversions of the same .rdm path must invoke rdm4-bin only once."""
+    cache_dir = tmp_path / "cache"
+    converted_dir = tmp_path / "converted"
+    src_rdm = cache_dir / "data/base/test.rdm"
+    src_rdm.parent.mkdir(parents=True)
+    src_rdm.write_bytes(b"fake-rdm")
+    fake_bin = tmp_path / "rdm4-bin.exe"
+    fake_bin.write_bytes(b"")
+
+    converter = RdmConverter(fake_bin, cache_dir, converted_dir=converted_dir)
+    call_count = 0
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> None:
+        nonlocal call_count
+        call_count += 1
+        out_dir = Path(cmd[cmd.index("-o") + 1])
+        (out_dir / "test.glb").write_bytes(b"fake-glb")
+
+    with (
+        patch("assetextractor.conversion.models.rdm_converter.subprocess.run", side_effect=_fake_run),
+        ThreadPoolExecutor(max_workers=6) as pool,
+    ):
+        results = list(pool.map(converter.convert, ["data/base/test.rdm"] * 12))
+
+    assert call_count == 1
+    assert all(p is not None and p.exists() for p in results)
+
+
+def test_export_multiple_buildings_parallel(assets: AssetCache, config: Config, tmp_path: Path) -> None:
+    """Parallel export of multiple buildings produces valid GLBs for every variation."""
+    try:
+        resolve_tool_paths(config)
+    except FileNotFoundError:
+        pytest.skip("External 3D tools (rdm4-bin, texconv, FileDBReader) not installed")
+
+    results, stats = export_building_models(
+        assets,
+        config,
+        tmp_path,
+        export_format="glb",
+        max_tex_size=512,
+        include_props=True,
+        all_variations=False,
+        guids={3174, 3310},
+        skip_rda_extract=True,
+        workers=4,
+    )
+    assert stats["exported"] == 2
+    assert stats["failed"] == 0
+    for key in ((3174, 0), (3310, 0)):
+        res = results[key]
+        assert res.glb_path is not None and res.glb_path.exists()
+        gltf: Any = GLTF2().load(str(res.glb_path))  # type: ignore[no-untyped-call]
+        assert gltf is not None and len(gltf.meshes) >= 1

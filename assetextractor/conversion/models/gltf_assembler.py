@@ -12,6 +12,7 @@ from trimesh.visual import TextureVisuals
 from trimesh.visual.material import PBRMaterial
 
 if TYPE_CHECKING:
+    import threading
     from pathlib import Path
 
     from assetextractor.conversion.models.cfg_parser import MaterialDef, SceneGraph
@@ -101,6 +102,7 @@ def assemble_scene(
     tex_converter: TextureConverter,
     *,
     material_cache: dict[MaterialDef, PBRMaterial] | None = None,
+    material_lock: threading.Lock | None = None,
 ) -> tuple[trimesh.Scene, int, int]:
     """Assemble a parsed :class:`SceneGraph` into a single Y-up ``trimesh.Scene``.
 
@@ -110,6 +112,26 @@ def assemble_scene(
     local_mat_cache: dict[MaterialDef, PBRMaterial] = material_cache if material_cache is not None else {}
     added = 0
     skipped = 0
+
+    def _get_or_build_material(mat_def: MaterialDef) -> PBRMaterial:
+        if material_lock is None:
+            pbr = local_mat_cache.get(mat_def)
+            if pbr is None:
+                pbr = _build_pbr_material(mat_def, tex_converter)
+                local_mat_cache[mat_def] = pbr
+            return pbr
+
+        with material_lock:
+            pbr = local_mat_cache.get(mat_def)
+        if pbr is not None:
+            return pbr
+        built = _build_pbr_material(mat_def, tex_converter)
+        with material_lock:
+            existing = local_mat_cache.get(mat_def)
+            if existing is not None:
+                return existing
+            local_mat_cache[mat_def] = built
+            return built
 
     for node_idx, mesh_node in enumerate(scene_graph.meshes):
         glb_path = rdm_converter.convert(mesh_node.rdm_path)
@@ -141,11 +163,7 @@ def assemble_scene(
             mat_slot: int | None = prim_mat_indices[prim_idx] if prim_idx < len(prim_mat_indices) else prim_idx
             if mat_slot is not None and 0 <= mat_slot < len(mesh_node.materials):
                 mat_def = mesh_node.materials[mat_slot]
-                pbr = local_mat_cache.get(mat_def)
-                if pbr is None:
-                    pbr = _build_pbr_material(mat_def, tex_converter)
-                    local_mat_cache[mat_def] = pbr
-                _apply_material_to_mesh(geom, pbr)
+                _apply_material_to_mesh(geom, _get_or_build_material(mat_def))
 
             # Verified 1:1 against food_bakery.cfg <AABBMin>/<AABBMax> vs rdm4-bin GLB bounds:
             # CFG [-1.5925, -0.1776, -1.8979]..[1.7963, 1.0961, 2.0963]
@@ -168,9 +186,12 @@ def export_assembled_scene(
     *,
     export_format: ExportFormat = "glb",
     material_cache: dict[MaterialDef, PBRMaterial] | None = None,
+    material_lock: threading.Lock | None = None,
 ) -> AssemblyResult:
     """Assemble and export a single building variation to ``.glb``, ``.obj``, or both."""
-    scene, added, skipped = assemble_scene(scene_graph, rdm_converter, tex_converter, material_cache=material_cache)
+    scene, added, skipped = assemble_scene(
+        scene_graph, rdm_converter, tex_converter, material_cache=material_cache, material_lock=material_lock
+    )
 
     if added == 0:
         return AssemblyResult(

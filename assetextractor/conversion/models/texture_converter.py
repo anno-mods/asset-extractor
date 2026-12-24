@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -12,6 +14,7 @@ from PIL import Image
 from assetextractor.conversion.models.cfg_parser import texture_dds_candidates
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
     from numpy.typing import NDArray
@@ -126,6 +129,16 @@ class TextureConverter:
         self.max_tex_size = max_tex_size
         self._magick_exe = shutil.which("magick")
         self._decoded_cache: dict[str, Path | None] = {}
+        self._state_lock = threading.Lock()
+        self._path_locks: dict[str, threading.Lock] = {}
+
+    def _lock_for(self, key: str) -> threading.Lock:
+        with self._state_lock:
+            lock = self._path_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._path_locks[key] = lock
+            return lock
 
     def resolve_existing_dds(self, raw_path: str | None) -> Path | None:
         """Locate the best existing .dds file in cache for a material texture path."""
@@ -138,51 +151,92 @@ class TextureConverter:
         return None
 
     def decode_dds_to_png(self, raw_path: str | None) -> Path | None:
-        """Decode a .dds texture into a cached PNG using texconv (with ImageMagick fallback)."""
+        """Decode a .dds texture into a cached PNG using texconv (with ImageMagick fallback).
+
+        Safe to call concurrently from multiple threads; each unique ``.dds`` path
+        is decoded at most once per run.
+        """
         dds_path = self.resolve_existing_dds(raw_path)
         if dds_path is None:
             return None
+        return self._decode_dds_path(dds_path)
 
+    def _decode_dds_path(self, dds_path: Path) -> Path | None:
+        """Thread-safely decode a pre-resolved .dds path to a cached PNG."""
         key = dds_path.as_posix().lower()
-        if key in self._decoded_cache:
-            return self._decoded_cache[key]
+        with self._lock_for(key):
+            with self._state_lock:
+                if key in self._decoded_cache:
+                    return self._decoded_cache[key]
 
-        rel = dds_path.resolve().relative_to(self.cache_path)
-        target = (self.converted_dir / rel).with_suffix(".png")
-        if target.exists():
-            self._decoded_cache[key] = target
-            return target
-
-        target.parent.mkdir(parents=True, exist_ok=True)
-
-        # Primary: Microsoft DirectXTex texconv.exe
-        try:
-            subprocess.run(
-                [str(self.texconv_path), "-ft", "png", "-y", "-o", str(target.parent), str(dds_path)],
-                check=True,
-                capture_output=True,
-                timeout=30,
-            )
+            rel = dds_path.resolve().relative_to(self.cache_path)
+            target = (self.converted_dir / rel).with_suffix(".png")
             if target.exists():
-                self._decoded_cache[key] = target
+                with self._state_lock:
+                    self._decoded_cache[key] = target
                 return target
-        except (subprocess.SubprocessError, OSError):
-            pass
 
-        # Fallback: ImageMagick if installed
-        if self._magick_exe is not None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+
             try:
                 subprocess.run(
-                    [self._magick_exe, str(dds_path), str(target)], check=True, capture_output=True, timeout=30
+                    [str(self.texconv_path), "-ft", "png", "-y", "-o", str(target.parent), str(dds_path)],
+                    check=True,
+                    capture_output=True,
+                    timeout=30,
                 )
                 if target.exists():
-                    self._decoded_cache[key] = target
+                    with self._state_lock:
+                        self._decoded_cache[key] = target
                     return target
             except (subprocess.SubprocessError, OSError):
                 pass
 
-        self._decoded_cache[key] = None
-        return None
+            if self._magick_exe is not None:
+                try:
+                    subprocess.run(
+                        [self._magick_exe, str(dds_path), str(target)], check=True, capture_output=True, timeout=30
+                    )
+                    if target.exists():
+                        with self._state_lock:
+                            self._decoded_cache[key] = target
+                        return target
+                except (subprocess.SubprocessError, OSError):
+                    pass
+
+            with self._state_lock:
+                self._decoded_cache[key] = None
+            return None
+
+    def decode_many(self, raw_paths: Iterable[str], *, workers: int = 1) -> dict[str, Path | None]:
+        """Deduplicate by resolved .dds path and decode textures concurrently."""
+        resolved_by_raw: dict[str, Path] = {}
+        unique_dds: dict[str, Path] = {}
+        for raw in raw_paths:
+            if not raw:
+                continue
+            dds = self.resolve_existing_dds(raw)
+            if dds is not None:
+                resolved_by_raw[raw] = dds
+                unique_dds.setdefault(dds.as_posix().lower(), dds)
+
+        if not unique_dds:
+            return {}
+
+        decoded_by_key: dict[str, Path | None] = {}
+        dds_items = list(unique_dds.items())
+        max_workers = max(1, min(workers, len(dds_items)))
+        if max_workers == 1:
+            for key, dds_path in dds_items:
+                decoded_by_key[key] = self._decode_dds_path(dds_path)
+        else:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = {pool.submit(self._decode_dds_path, dds_path): key for key, dds_path in dds_items}
+                for fut in as_completed(futures):
+                    key = futures[fut]
+                    decoded_by_key[key] = fut.result()
+
+        return {raw: decoded_by_key.get(dds.as_posix().lower()) for raw, dds in resolved_by_raw.items()}
 
     def build_pbr_images(self, mat: MaterialDef) -> tuple[Image.Image | None, Image.Image | None, Image.Image | None]:
         """Return (base_color_img, normal_img, orm_img) resized for web glTF delivery."""
