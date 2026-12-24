@@ -152,6 +152,7 @@ class MaterialDef:
     ao_tex: str | None = None
     opacity: float = 1.0
     alpha_mode: Literal["OPAQUE", "MASK", "BLEND"] = "OPAQUE"
+    alpha_cutoff: float | None = None
     double_sided: bool = False
 
 
@@ -166,7 +167,23 @@ class MeshNode:
     source_cfg: str
 
 
+@dataclass(frozen=True)
+class DecalNode:
+    """A ground placement decal quad parsed from ``<Decals><Config>``."""
+
+    name: str
+    extents_xz: tuple[float, float]
+    tex_coords: tuple[float, float, float, float]
+    transform: NDArray[np.float64]
+    material: MaterialDef
+    source_cfg: str
+
+
 def _empty_mesh_list() -> list[MeshNode]:
+    return []
+
+
+def _empty_decal_list() -> list[DecalNode]:
     return []
 
 
@@ -180,6 +197,7 @@ class SceneGraph:
 
     cfg_path: str
     meshes: list[MeshNode] = field(default_factory=_empty_mesh_list)
+    decals: list[DecalNode] = field(default_factory=_empty_decal_list)
     missing_sub_cfgs: list[str] = field(default_factory=_empty_str_list)
     missing_prps: list[str] = field(default_factory=_empty_str_list)
 
@@ -208,13 +226,26 @@ def parse_material_node(mat_node: etree._Element) -> MaterialDef:
 
     ao_tex = mat_node.findtext("cSeparateAOTex") if _parse_bool(mat_node, "SEPARATE_AO_TEXTURE") else None
     opacity = _parse_float(mat_node, "cOpacity", 1.0)
-    double_sided = _parse_bool(mat_node, "DOUBLE_SIDED")
 
-    # ShaderID 4/5 are cutout shaders; 2 is glass; flags can also enable blending.
+    double_sided_elem = mat_node.find("DOUBLE_SIDED")
+    double_sided = _parse_bool(mat_node, "DOUBLE_SIDED") if double_sided_elem is not None else (shader_id == "23")
+
+    alpha_cutoff: float | None = None
+    # ShaderID 2=glass (BLEND); 4/5=cutout, 23=vegetation (MASK); flags can also enable blending/testing.
     if _parse_bool(mat_node, "ALPHA_BLEND_ENABLED") or _parse_bool(mat_node, "FORCE_ALPHA_BLEND") or shader_id == "2":
         alpha_mode: Literal["OPAQUE", "MASK", "BLEND"] = "BLEND"
-    elif _parse_bool(mat_node, "ALPHA_TEST_ENABLED") or shader_id in ("4", "5"):
+    elif (
+        _parse_bool(mat_node, "ALPHA_TEST_ENABLED")
+        or shader_id in ("4", "5", "23")
+        or _parse_bool(mat_node, "ENABLE_CAM_DEPEND_ALPHA")
+        or mat_node.find("cShadowAlphaRef") is not None
+    ):
         alpha_mode = "MASK"
+        if mat_node.find("cShadowAlphaRef") is not None:
+            raw_ref = _parse_float(mat_node, "cShadowAlphaRef", 0.5)
+            alpha_cutoff = max(0.2, min(0.5, raw_ref))
+        else:
+            alpha_cutoff = 0.5
     else:
         alpha_mode = "OPAQUE"
 
@@ -230,6 +261,7 @@ def parse_material_node(mat_node: etree._Element) -> MaterialDef:
         ao_tex=ao_tex.strip() if ao_tex and ao_tex.strip() else None,
         opacity=opacity,
         alpha_mode=alpha_mode,
+        alpha_cutoff=alpha_cutoff,
         double_sided=double_sided,
     )
 
@@ -285,6 +317,7 @@ def _parse_cfg_recursive(
     scene: SceneGraph,
     *,
     include_props: bool,
+    include_decals: bool,
     filedb_reader: Path | None,
     stack: frozenset[str],
     depth: int,
@@ -348,6 +381,7 @@ def _parse_cfg_recursive(
                 world_tf,
                 scene,
                 include_props=include_props,
+                include_decals=include_decals,
                 filedb_reader=filedb_reader,
                 stack=next_stack,
                 depth=depth + 1,
@@ -394,6 +428,41 @@ def _parse_cfg_recursive(
                     )
                 )
 
+    # 4. Terrain ground placement decals (<Decals><Config>)
+    if include_decals:
+        for idx, decal_node in enumerate(root.findall("Decals/Config")):
+            decal_type = (decal_node.findtext("Type") or "Terrain").strip().lower()
+            if decal_type != "terrain":
+                continue
+            ext_x = _parse_float(decal_node, "Extents.x", 0.0)
+            ext_z = _parse_float(decal_node, "Extents.z", 0.0)
+            if ext_x <= 0.0 or ext_z <= 0.0:
+                continue
+            mat_node = decal_node.find("Materials/Config")
+            if mat_node is None:
+                continue
+            mat_def = parse_material_node(mat_node)
+            if not mat_def.diffuse_tex:
+                continue
+            u0 = _parse_float(decal_node, "TexCoords.x", 0.0)
+            v0 = _parse_float(decal_node, "TexCoords.y", 0.0)
+            u1 = _parse_float(decal_node, "TexCoords.z", 1.0)
+            v1 = _parse_float(decal_node, "TexCoords.w", 1.0)
+            if u0 == 0.0 and v0 == 0.0 and u1 == 0.0 and v1 == 0.0:
+                u0, v0, u1, v1 = 0.0, 0.0, 1.0, 1.0
+            world_tf = parent_transform @ read_orientation_transform(decal_node)
+            decal_name = decal_node.findtext("Name") or f"ground_decal_{idx}"
+            scene.decals.append(
+                DecalNode(
+                    name=decal_name,
+                    extents_xz=(ext_x, ext_z),
+                    tex_coords=(u0, v0, u1, v1),
+                    transform=world_tf,
+                    material=mat_def,
+                    source_cfg=rel_cfg,
+                )
+            )
+
 
 def _parse_xml_cached(
     path: Path, xml_cache: dict[Path, etree._Element | None] | None, xml_lock: threading.Lock | None
@@ -424,6 +493,7 @@ def parse_cfg_scene(
     cache_path: Path,
     *,
     include_props: bool = True,
+    include_decals: bool = True,
     filedb_reader: Path | None = None,
     max_depth: int = 8,
     xml_cache: dict[Path, etree._Element | None] | None = None,
@@ -442,6 +512,7 @@ def parse_cfg_scene(
         np.eye(4, dtype=np.float64),
         scene,
         include_props=include_props,
+        include_decals=include_decals,
         filedb_reader=filedb_reader,
         stack=frozenset(),
         depth=0,

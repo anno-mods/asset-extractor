@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 from PIL import Image
@@ -114,6 +114,35 @@ def pack_orm_texture(
 
     orm = np.stack([ao_ch, rough_ch, metal_ch], axis=-1).astype(np.uint8)
     return Image.fromarray(orm, mode="RGB")
+
+
+def detect_diffuse_alpha_mode(
+    rgba_arr: NDArray[np.uint8], declared_mode: Literal["OPAQUE", "MASK", "BLEND"], *, is_decal: bool = False
+) -> Literal["OPAQUE", "MASK", "BLEND"]:
+    """Determine effective glTF alphaMode from diffuse texture alpha when XML omits cutout flags.
+
+    Anno 117 foliage/prop atlases (ivy, bushes, flowers) often use ``ShaderID=8``
+    without ``ALPHA_TEST_ENABLED`` while encoding cutout shapes in diffuse alpha.
+    Terrain decals (``ShaderID=1``) use alpha for smooth border fadeout (``BLEND``).
+    """
+    if declared_mode != "OPAQUE":
+        return declared_mode
+
+    if rgba_arr.ndim != 3 or rgba_arr.shape[2] < 4:
+        return "OPAQUE"
+
+    alpha = rgba_arr[:, :, 3]
+    frac_transparent = float((alpha < 128).mean())
+    frac_partial = float(((alpha > 10) & (alpha < 245)).mean())
+
+    if is_decal:
+        if frac_partial >= 0.01 or frac_transparent >= 0.005:
+            return "BLEND"
+        return "OPAQUE"
+
+    if frac_transparent >= 0.005:
+        return "MASK"
+    return "OPAQUE"
 
 
 class TextureConverter:
@@ -238,14 +267,19 @@ class TextureConverter:
 
         return {raw: decoded_by_key.get(dds.as_posix().lower()) for raw, dds in resolved_by_raw.items()}
 
-    def build_pbr_images(self, mat: MaterialDef) -> tuple[Image.Image | None, Image.Image | None, Image.Image | None]:
-        """Return (base_color_img, normal_img, orm_img) resized for web glTF delivery."""
+    def build_pbr_data(
+        self, mat: MaterialDef
+    ) -> tuple[Image.Image | None, Image.Image | None, Image.Image | None, Literal["OPAQUE", "MASK", "BLEND"]]:
+        """Return ``(base_color_img, normal_img, orm_img, effective_alpha_mode)`` resized for web glTF."""
         base_img: Image.Image | None = None
+        effective_alpha: Literal["OPAQUE", "MASK", "BLEND"] = mat.alpha_mode
         diff_png = self.decode_dds_to_png(mat.diffuse_tex)
         if diff_png is not None:
             with Image.open(diff_png) as im:
-                mode = "RGBA" if mat.alpha_mode != "OPAQUE" else "RGB"
-                base_img = _resize_image(im.convert(mode), self.max_tex_size)
+                rgba_im = _resize_image(im.convert("RGBA"), self.max_tex_size)
+                rgba_arr = np.asarray(rgba_im, dtype=np.uint8)
+                effective_alpha = detect_diffuse_alpha_mode(rgba_arr, mat.alpha_mode, is_decal=(mat.shader_id == "1"))
+                base_img = rgba_im if effective_alpha != "OPAQUE" else rgba_im.convert("RGB")
 
         normal_img: Image.Image | None = None
         roughness_u8: NDArray[np.uint8] | None = None
@@ -273,4 +307,9 @@ class TextureConverter:
                 roughness_u8=roughness_u8, metal_arr=metal_arr, ao_arr=ao_arr, default_metallic=mat.metallic_factor
             )
 
+        return base_img, normal_img, orm_img, effective_alpha
+
+    def build_pbr_images(self, mat: MaterialDef) -> tuple[Image.Image | None, Image.Image | None, Image.Image | None]:
+        """Return (base_color_img, normal_img, orm_img) resized for web glTF delivery."""
+        base_img, normal_img, orm_img, _ = self.build_pbr_data(mat)
         return base_img, normal_img, orm_img

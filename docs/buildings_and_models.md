@@ -125,6 +125,7 @@ uv run python -m assetextractor.conversion.models.export_models [OPTIONS]
 | `--templates [TEMPLATES ...]` | `None` | Optional template name filter (e.g., `Production`). |
 | `--limit LIMIT` | `None` | Optional maximum number of buildings to export. |
 | `--no-props` | `false` | Exclude prop sub-`.cfg`/`.prp` meshes. |
+| `--no-decals` | `false` | Exclude terrain ground placement decals. |
 | `--first-variation-only` | `false` | Export only variation `0` per building. |
 | `--skip-rda-extract` | `false` | Use only `.rdm`/`.dds` files already in `.cache`. |
 | `--language LANGUAGE` | `english` | Localization language. |
@@ -224,6 +225,9 @@ Because multiple buildings share prop `.cfg` files, `.rdm` meshes, and `.dds` te
 - **PBR channel packing**:
   - `*_norm_0.dds`: R/G = tangent-space normal XY (B unused → Z reconstructed), A = Glossiness (`Roughness = 1 - A * glossiness_factor`).
   - `*_metal_0.dds`: R/G/B = Metallic, A = Ambient Occlusion → packed into glTF 2.0 ORM (`R=AO`, `G=Roughness`, `B=Metallic`).
+- **Ground placement decals**: `<Decals><Config>` (`Type == "Terrain"`) are emitted as `+Y`-up ground quads at `y = -0.002` with verified Anno 117 UV orientation and `BLEND` alpha for soft border fadeout (disable with `--no-decals`).
+- **Alpha cutout & transparency**: `ShaderID=23` (vegetation), cutout shaders (`4`/`5`), and `ShaderID=8` foliage/prop textures with diffuse alpha cutouts automatically preserve RGBA diffuse textures and export glTF `alphaMode: "MASK"` with `alphaCutoff` and `doubleSided` where appropriate.
+- **Vertex normals**: GLB export runs with `include_normals=True, unitize_normals=True` so Three.js PBR shading and glTF validators receive valid unitized `NORMAL` attributes.
 - **Coordinate alignment**: Verified 1:1 between `food_bakery.cfg` `<AABBMin>/<AABBMax>` and `rdm4-bin` Y-up GLB bounds (`[-1.5925, -0.1776, -1.8979]..[1.7963, 1.0961, 2.0963]` vs `[-1.5928, -0.1776, -1.8975]..[1.7959, 1.0957, 2.0957]`) — no X-axis mirroring or rescaling required.
 
 ---

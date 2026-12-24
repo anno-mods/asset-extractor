@@ -23,6 +23,11 @@ def _iter_scene_texture_paths(scenes: Iterable[SceneGraph]) -> list[str]:
                 for tex_path in (mat.diffuse_tex, mat.normal_tex, mat.metallic_tex, mat.ao_tex):
                     if tex_path:
                         paths.add(tex_path)
+        for decal in scene.decals:
+            mat = decal.material
+            for tex_path in (mat.diffuse_tex, mat.normal_tex, mat.metallic_tex, mat.ao_tex):
+                if tex_path:
+                    paths.add(tex_path)
     return sorted(paths)
 
 

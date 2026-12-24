@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+import trimesh
 from pygltflib import GLTF2  # type: ignore[import-untyped]
 
 from assetextractor.conversion.models.cfg_parser import (
@@ -20,9 +21,14 @@ from assetextractor.conversion.models.cfg_parser import (
     texture_dds_candidates,
 )
 from assetextractor.conversion.models.export_models import export_building_models
+from assetextractor.conversion.models.gltf_assembler import _ensure_vertex_normals
 from assetextractor.conversion.models.rdm_converter import RdmConverter
 from assetextractor.conversion.models.setup_tools import resolve_tool_paths
-from assetextractor.conversion.models.texture_converter import pack_normal_and_gloss, pack_orm_texture
+from assetextractor.conversion.models.texture_converter import (
+    detect_diffuse_alpha_mode,
+    pack_normal_and_gloss,
+    pack_orm_texture,
+)
 
 if TYPE_CHECKING:
     from assetextractor.extraction.utils import Config
@@ -146,6 +152,116 @@ def test_pbr_channel_packing() -> None:
     assert int(orm_px[2]) == 200  # B = Metallic
 
 
+def test_parse_cfg_decals_and_foliage_transparency(tmp_path: Path) -> None:
+    """Verify <Decals> Terrain parsing and ShaderID=23 vegetation MASK/doubleSided defaults."""
+    cfg_dir = tmp_path / "data/base/graphics/test"
+    cfg_dir.mkdir(parents=True)
+    cfg_file = cfg_dir / "house.cfg"
+    cfg_file.write_text(
+        """<Config>
+  <Models>
+    <Config>
+      <Name>cypress</Name>
+      <FileName>data/base/graphics/test/cypress.fbx</FileName>
+      <Materials>
+        <Config>
+          <Name>new_cypress</Name>
+          <ShaderID>23</ShaderID>
+          <DIFFUSE_ENABLED>1</DIFFUSE_ENABLED>
+          <cModelDiffTex>data/base/graphics/test/cypress_diff.psd</cModelDiffTex>
+          <cShadowAlphaRef>0.2</cShadowAlphaRef>
+          <ENABLE_CAM_DEPEND_ALPHA>1</ENABLE_CAM_DEPEND_ALPHA>
+        </Config>
+      </Materials>
+    </Config>
+  </Models>
+  <Decals>
+    <Config>
+      <ConfigType>DECAL</ConfigType>
+      <Type>Terrain</Type>
+      <Extents.x>1.75</Extents.x>
+      <Extents.y>0.25</Extents.y>
+      <Extents.z>1.75</Extents.z>
+      <TexCoords.x>0</TexCoords.x><TexCoords.y>0</TexCoords.y>
+      <TexCoords.z>0</TexCoords.z><TexCoords.w>0</TexCoords.w>
+      <Transformer>
+        <Config>
+          <ConfigType>ORIENTATION_TRANSFORM</ConfigType>
+          <Position.x>1.0</Position.x><Position.y>0.0</Position.y><Position.z>-0.5</Position.z>
+        </Config>
+      </Transformer>
+      <Materials>
+        <Config>
+          <Name>ground</Name>
+          <ShaderID>1</ShaderID>
+          <DIFFUSE_ENABLED>1</DIFFUSE_ENABLED>
+          <cModelDiffTex>data/base/graphics/test/ground_diff.tga</cModelDiffTex>
+        </Config>
+      </Materials>
+    </Config>
+  </Decals>
+</Config>""",
+        encoding="utf-8",
+    )
+
+    scene = parse_cfg_scene(cfg_file, tmp_path, include_decals=True)
+    assert len(scene.meshes) == 1
+    tree_mat = scene.meshes[0].materials[0]
+    assert tree_mat.alpha_mode == "MASK"
+    assert tree_mat.alpha_cutoff is not None and abs(tree_mat.alpha_cutoff - 0.2) < 1e-6
+    assert tree_mat.double_sided is True
+
+    assert len(scene.decals) == 1
+    decal = scene.decals[0]
+    assert decal.extents_xz == (1.75, 1.75)
+    assert decal.tex_coords == (0.0, 0.0, 1.0, 1.0)
+    assert np.allclose(decal.transform[:3, 3], [1.0, 0.0, -0.5])
+    assert decal.material.diffuse_tex == "data/base/graphics/test/ground_diff.tga"
+
+    no_decals = parse_cfg_scene(cfg_file, tmp_path, include_decals=False)
+    assert len(no_decals.decals) == 0
+
+
+def test_detect_diffuse_alpha_mode() -> None:
+    """Verify automatic alphaMode detection for opaque, foliage cutout, and decal fade textures."""
+    opaque = np.full((10, 10, 4), [128, 128, 128, 255], dtype=np.uint8)
+    assert detect_diffuse_alpha_mode(opaque, "OPAQUE", is_decal=False) == "OPAQUE"
+    assert detect_diffuse_alpha_mode(opaque, "OPAQUE", is_decal=True) == "OPAQUE"
+
+    foliage = opaque.copy()
+    foliage[:5, :, 3] = 0
+    assert detect_diffuse_alpha_mode(foliage, "OPAQUE", is_decal=False) == "MASK"
+    assert detect_diffuse_alpha_mode(foliage, "OPAQUE", is_decal=True) == "BLEND"
+
+    decal_fade = opaque.copy()
+    decal_fade[0, :, 3] = 120
+    assert detect_diffuse_alpha_mode(decal_fade, "OPAQUE", is_decal=True) == "BLEND"
+    assert detect_diffuse_alpha_mode(foliage, "BLEND", is_decal=False) == "BLEND"
+
+
+def test_ensure_vertex_normals_and_cache_preservation() -> None:
+    """Verify pure-NumPy normal fallback and that copy(include_cache=True) preserves baked normals."""
+    verts = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+    faces = np.array([[0, 1, 2]], dtype=np.int64)
+    mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+    mesh_cache: dict[str, Any] = mesh._cache.cache  # type: ignore[reportUnknownMemberType]
+    assert "vertex_normals" not in mesh_cache
+
+    _ensure_vertex_normals(mesh)
+    assert "vertex_normals" in mesh_cache
+    vn = np.asarray(mesh_cache["vertex_normals"], dtype=np.float64)
+    assert vn.shape == (3, 3)
+    assert np.allclose(vn, [[0.0, 1.0, 0.0]] * 3)
+
+    # Custom author-baked normals must survive copy(include_cache=True) + _ensure_vertex_normals
+    custom = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    mesh.vertex_normals = custom
+    copied = mesh.copy(include_cache=True)
+    _ensure_vertex_normals(copied)
+    copied_cache: dict[str, Any] = copied._cache.cache  # type: ignore[reportUnknownMemberType]
+    assert np.allclose(np.asarray(copied_cache["vertex_normals"], dtype=np.float64), custom)
+
+
 def test_export_bakery_glb_and_obj(assets: AssetCache, config: Config, tmp_path: Path) -> None:
     """End-to-end export of Bakery (3174) to both .glb and .obj, validating geometry and bounds."""
     try:
@@ -176,6 +292,12 @@ def test_export_bakery_glb_and_obj(assets: AssetCache, config: Config, tmp_path:
     assert gltf.meshes and len(gltf.meshes) >= 1
     assert gltf.materials and len(gltf.materials) >= 1
     assert gltf.images and len(gltf.images) >= 1
+    # Verify vertex normals are exported on every primitive
+    for mesh in gltf.meshes:
+        for prim in mesh.primitives:
+            assert prim.attributes.NORMAL is not None, "Expected NORMAL attribute on exported GLB primitive"
+    # Verify ground decal node is included
+    assert any("decal" in (n.name or "").lower() for n in gltf.nodes), "Expected ground placement decal node"
 
     # Validate OBJ contains vertices and faces
     obj_text = res.obj_path.read_text(encoding="utf-8", errors="ignore")

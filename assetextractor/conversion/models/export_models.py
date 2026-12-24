@@ -117,6 +117,11 @@ def _collect_unique_assets(work_items: list[tuple[Asset, int, SceneGraph]]) -> t
                 for tex_path in (mat.diffuse_tex, mat.normal_tex, mat.metallic_tex, mat.ao_tex):
                     if tex_path:
                         textures.add(tex_path)
+        for decal in sg.decals:
+            mat = decal.material
+            for tex_path in (mat.diffuse_tex, mat.normal_tex, mat.metallic_tex, mat.ao_tex):
+                if tex_path:
+                    textures.add(tex_path)
     return sorted(rdms), sorted(textures)
 
 
@@ -125,6 +130,7 @@ def _parse_work_items(
     cache_path: Path,
     *,
     include_props: bool,
+    include_decals: bool,
     filedb_reader: Path,
     workers: int,
 ) -> list[tuple[Asset, int, SceneGraph]]:
@@ -141,6 +147,7 @@ def _parse_work_items(
             cfg_file,
             cache_path,
             include_props=include_props,
+            include_decals=include_decals,
             filedb_reader=filedb_reader,
             xml_cache=xml_cache,
             xml_lock=xml_lock,
@@ -170,6 +177,7 @@ def export_building_models(
     export_format: ExportFormat = "glb",
     max_tex_size: int | None = 1024,
     include_props: bool = True,
+    include_decals: bool = True,
     all_variations: bool = True,
     guids: set[int] | None = None,
     templates: set[str] | None = None,
@@ -226,6 +234,7 @@ def export_building_models(
         raw_items,
         config.cache_path,
         include_props=include_props,
+        include_decals=include_decals,
         filedb_reader=tools.filedb_reader,
         workers=effective_workers,
     )
@@ -356,6 +365,7 @@ def main() -> None:
     parser.add_argument("--templates", type=str, nargs="*", default=None, help="Optional template name filter.")
     parser.add_argument("--limit", type=int, default=None, help="Optional max number of buildings to export.")
     parser.add_argument("--no-props", action="store_true", help="Exclude prop sub-.cfg/.prp meshes.")
+    parser.add_argument("--no-decals", action="store_true", help="Exclude terrain ground placement decals.")
     parser.add_argument("--first-variation-only", action="store_true", help="Export only variation 0 per building.")
     parser.add_argument("--skip-rda-extract", action="store_true", help="Use only files already in .cache.")
     parser.add_argument("--language", type=str, default="english", help="Localization language (default: english).")
@@ -375,6 +385,7 @@ def main() -> None:
             export_format=args.format,
             max_tex_size=max_tex,
             include_props=not args.no_props,
+            include_decals=not args.no_decals,
             all_variations=not args.first_variation_only,
             guids=set(args.guids) if args.guids else None,
             templates=set(args.templates) if args.templates else None,

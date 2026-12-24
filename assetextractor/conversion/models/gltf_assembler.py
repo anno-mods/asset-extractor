@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     import threading
     from pathlib import Path
 
-    from assetextractor.conversion.models.cfg_parser import MaterialDef, SceneGraph
+    from assetextractor.conversion.models.cfg_parser import DecalNode, MaterialDef, SceneGraph
     from assetextractor.conversion.models.rdm_converter import RdmConverter
     from assetextractor.conversion.models.texture_converter import TextureConverter
 
@@ -57,7 +57,7 @@ def _read_primitive_material_indices(glb_path: Path) -> list[int | None]:
 
 def _build_pbr_material(mat_def: MaterialDef, tex_converter: TextureConverter) -> PBRMaterial:
     """Create a glTF 2.0 compatible ``trimesh`` PBRMaterial from an Anno 117 MaterialDef."""
-    base_img, normal_img, orm_img = tex_converter.build_pbr_images(mat_def)
+    base_img, normal_img, orm_img, effective_alpha = tex_converter.build_pbr_data(mat_def)
 
     r, g, b, a = mat_def.diffuse_color
     base_factor = np.array(
@@ -72,6 +72,11 @@ def _build_pbr_material(mat_def: MaterialDef, tex_converter: TextureConverter) -
 
     roughness_factor = 1.0 if orm_img is not None else float(np.clip(1.0 - mat_def.glossiness_factor, 0.05, 1.0))
     metallic_factor = 1.0 if orm_img is not None else float(np.clip(mat_def.metallic_factor, 0.0, 1.0))
+    alpha_cutoff: float | None = None
+    if effective_alpha == "MASK":
+        alpha_cutoff = mat_def.alpha_cutoff if mat_def.alpha_cutoff is not None else 0.5
+
+    double_sided = mat_def.double_sided or (effective_alpha == "MASK" and mat_def.shader_id in ("4", "5", "23"))
 
     return PBRMaterial(
         name=mat_def.name,
@@ -82,9 +87,66 @@ def _build_pbr_material(mat_def: MaterialDef, tex_converter: TextureConverter) -
         occlusionTexture=orm_img,
         metallicFactor=metallic_factor,
         roughnessFactor=roughness_factor,
-        alphaMode=mat_def.alpha_mode,
-        doubleSided=mat_def.double_sided,
+        alphaMode=effective_alpha,
+        alphaCutoff=alpha_cutoff,
+        doubleSided=double_sided,
     )
+
+
+def _build_decal_mesh(decal: DecalNode, material: PBRMaterial) -> trimesh.Trimesh:
+    """Create a +Y-up terrain ground decal quad with verified Anno 117 UV orientation.
+
+    Verified against ``residence_tier02_estate01.cfg``:
+    - ``-X, -Z`` (well corner) -> ``(u0, v0)`` bottom-left
+    - ``-X, +Z`` (main upper wing) -> ``(u0, v1)`` top-left
+    - ``+X, +Z`` (cypress garden) -> ``(u1, v1)`` top-right
+    - ``+X, -Z`` (lower wing) -> ``(u1, v0)`` bottom-right
+    """
+    ex, ez = decal.extents_xz
+    u0, v0, u1, v1 = decal.tex_coords
+    y = -0.002  # Tiny drop below y=0.0 to avoid coplanar z-fighting with floor meshes.
+
+    vertices = np.array([[-ex, y, -ez], [-ex, y, ez], [ex, y, ez], [ex, y, -ez]], dtype=np.float64)
+    faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+    normals = np.array([[0.0, 1.0, 0.0]] * 4, dtype=np.float64)
+    uvs = np.array([[u0, v0], [u0, v1], [u1, v1], [u1, v0]], dtype=np.float64)
+
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, vertex_normals=normals, process=False)
+    mesh.visual = TextureVisuals(uv=uvs, material=material)
+    return mesh
+
+
+def _ensure_vertex_normals(mesh: trimesh.Trimesh) -> None:
+    """Populate unitized area-weighted vertex normals in pure NumPy when missing.
+
+    ``trimesh`` falls back to a slow loop and logs ``scipy`` tracebacks when
+    ``vertex_normals`` is absent from ``mesh._cache``. Computing them via
+    vectorized NumPy avoids both the missing-dependency warnings and the
+    performance penalty while preserving author-baked normals when present.
+    """
+    cache_dict: dict[str, Any] = mesh._cache.cache  # type: ignore[reportUnknownMemberType]
+    if "vertex_normals" in cache_dict:
+        return
+
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    if len(verts) == 0 or len(faces) == 0:
+        return
+
+    v0 = verts[faces[:, 0]]
+    v1 = verts[faces[:, 1]]
+    v2 = verts[faces[:, 2]]
+    face_normals = np.cross(v1 - v0, v2 - v0)
+
+    accum = np.zeros_like(verts)
+    np.add.at(accum, faces[:, 0], face_normals)
+    np.add.at(accum, faces[:, 1], face_normals)
+    np.add.at(accum, faces[:, 2], face_normals)
+
+    norms = np.linalg.norm(accum, axis=1, keepdims=True)
+    safe_norms = np.where(norms > 1e-12, norms, 1.0)
+    unit_normals = np.where(norms > 1e-12, accum / safe_norms, np.array([0.0, 1.0, 0.0]))
+    mesh.vertex_normals = unit_normals
 
 
 def _apply_material_to_mesh(mesh: trimesh.Trimesh, material: PBRMaterial) -> trimesh.Trimesh:
@@ -110,6 +172,7 @@ def assemble_scene(
     """
     output = trimesh.Scene()
     local_mat_cache: dict[MaterialDef, PBRMaterial] = material_cache if material_cache is not None else {}
+    loaded_glb_cache: dict[Path, tuple[trimesh.Scene, list[int | None]] | None] = {}
     added = 0
     skipped = 0
 
@@ -139,17 +202,28 @@ def assemble_scene(
             skipped += 1
             continue
 
-        try:
-            loaded = cast("Any", trimesh.load(str(glb_path), force="scene", process=False))  # type: ignore[reportUnknownMemberType]
-        except Exception:
+        cached_entry = loaded_glb_cache.get(glb_path)
+        if glb_path not in loaded_glb_cache:
+            try:
+                loaded_obj = cast("Any", trimesh.load(str(glb_path), force="scene", process=False))  # type: ignore[reportUnknownMemberType]
+            except Exception:
+                loaded_glb_cache[glb_path] = None
+                skipped += 1
+                continue
+
+            if not isinstance(loaded_obj, trimesh.Scene) or len(loaded_obj.geometry) == 0:  # type: ignore[reportUnknownArgumentType, reportUnknownMemberType]
+                loaded_glb_cache[glb_path] = None
+                skipped += 1
+                continue
+
+            cached_entry = (loaded_obj, _read_primitive_material_indices(glb_path))
+            loaded_glb_cache[glb_path] = cached_entry
+
+        if cached_entry is None:
             skipped += 1
             continue
 
-        if not isinstance(loaded, trimesh.Scene) or len(loaded.geometry) == 0:  # type: ignore[reportUnknownArgumentType, reportUnknownMemberType]
-            skipped += 1
-            continue
-
-        prim_mat_indices = _read_primitive_material_indices(glb_path)
+        loaded, prim_mat_indices = cached_entry
         # Preserve node transforms embedded in the .rdm glTF (usually identity).
         node_names = list(loaded.graph.nodes_geometry)
 
@@ -159,7 +233,10 @@ def assemble_scene(
             if not isinstance(base_geom, trimesh.Trimesh) or len(base_geom.vertices) == 0:
                 continue
 
-            geom = base_geom.copy()
+            # include_cache=True preserves author-baked vertex_normals from rdm4-bin
+            # so trimesh doesn't wipe them and fall back to slow scipy normal recomputation.
+            geom = base_geom.copy(include_cache=True)
+            _ensure_vertex_normals(geom)
             mat_slot: int | None = prim_mat_indices[prim_idx] if prim_idx < len(prim_mat_indices) else prim_idx
             if mat_slot is not None and 0 <= mat_slot < len(mesh_node.materials):
                 mat_def = mesh_node.materials[mat_slot]
@@ -173,6 +250,13 @@ def assemble_scene(
             unique_name = f"{mesh_node.name}_{node_idx}_{prim_idx}"
             output.add_geometry(geom, node_name=unique_name, geom_name=unique_name, transform=final_tf)  # type: ignore[reportUnknownMemberType]
             added += 1
+
+    for decal_idx, decal in enumerate(scene_graph.decals):
+        mat = _get_or_build_material(decal.material)
+        decal_mesh = _build_decal_mesh(decal, mat)
+        unique_name = f"{decal.name}_decal_{decal_idx}"
+        output.add_geometry(decal_mesh, node_name=unique_name, geom_name=unique_name, transform=decal.transform)  # type: ignore[reportUnknownMemberType]
+        added += 1
 
     return output, added, skipped
 
@@ -210,7 +294,7 @@ def export_assembled_scene(
 
     if export_format in ("glb", "both"):
         glb_path = output_dir / f"{stem}.glb"
-        glb_bytes: Any = scene.export(file_type="glb")  # type: ignore[reportUnknownMemberType]
+        glb_bytes: Any = scene.export(file_type="glb", include_normals=True, unitize_normals=True)  # type: ignore[reportUnknownMemberType]
         if isinstance(glb_bytes, (bytes, bytearray)):
             glb_path.write_bytes(bytes(glb_bytes))
         else:
