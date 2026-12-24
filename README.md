@@ -77,8 +77,8 @@ A modular python library (basically a set of scripts) to read the assets.xml, re
 
     This extracts:
     - All files from `config.rda`
-    - Icon files from `ui.rda`
-    - `.ifo` files from `graphics_*.rda` files
+    - Icon files from `ui.rda` and `zz_patchfiles_*.rda`
+    - `.ifo`, `.cfg`, and `.prp` metadata files from base, DLC/CDLC graphics, and `zz_patchfiles_*.rda` files
 
 6. **Important**: Run `extract.cmd` whenever there is a game update to refresh the extracted files.
 
@@ -111,6 +111,28 @@ Image conversion (DDS to WebP via `FileNameAttribute.get_image()` / `get_data_ur
     (combine extras as needed, e.g., `uv sync --dev --extra jupyter --extra images`)
 
 3. Restart your terminal (and VS Code) so the `MAGICK_HOME` variable is picked up.
+
+### Optional: Buildings JSON & Parallel 3D Model Export
+
+To export all player-buildable buildings (with `.ifo` footprint sizes) to JSON and convert in-game `.rdm`/`.dds` building models (all variations & props) to web-ready `.glb` or `.obj` files in parallel:
+
+```sh
+# 1. Install optional Python dependencies (combine with other extras as needed)
+uv sync --dev --extra models --extra images --extra jupyter
+
+# 2. Download rdm4-bin, texconv, and FileDBReader into ./tools/
+uv run python -m assetextractor.conversion.models.setup_tools
+
+# 3. Export buildings JSON
+uv run python -m assetextractor.conversion.statistics.building_extractor \
+  --output results/tables/buildings_en.json --language english --model-format glb
+
+# 4. Export 3D models in parallel (default format: glb; use --format both or obj)
+uv run python -m assetextractor.conversion.models.export_models \
+  --output results/models --format glb --max-tex-size 1024 --workers 4
+```
+
+See [docs/buildings_and_models.md](docs/buildings_and_models.md) for the full CLI reference, recipes, JSON schema, and parallel pipeline details.
 
 ### Development
 

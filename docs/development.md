@@ -6,6 +6,7 @@
 uv sync                  # core deps
 uv sync --dev            # + dev tools (nox, pyright, ruff)
 uv sync --extra jupyter  # + Jupyter
+uv sync --extra models   # + 3D model export (pygltflib, trimesh, Pillow, numpy)
 ```
 
 ## Code Quality
@@ -38,6 +39,11 @@ extract.cmd                                    # extract RDA files (after game u
 uv run python main.py                          # generate asset browser only
 uv run python main.py --version "1.0.1"        # browser + snapshot + version report
 new_version.bat                                # full release: extract, generate, snapshot, archive, export
+
+# Buildings JSON & parallel 3D model export (see docs/buildings_and_models.md)
+uv run python -m assetextractor.conversion.models.setup_tools
+uv run python -m assetextractor.conversion.statistics.building_extractor --output results/tables/buildings_en.json
+uv run python -m assetextractor.conversion.models.export_models --output results/models --format glb --workers 4
 ```
 
 ## Asset Versioning CLI
@@ -57,6 +63,9 @@ uv run python -m assetextractor.versioning [cmd] --help
 - `game_path` — Anno installation directory
 - `cache_path` — extracted files location
 - `assetbrowser_dir` — HTML output directory
+- `models_dir` *(optional)* — 3D model export output directory (defaults to `results/models`)
+- `tools_dir` *(optional)* — downloaded external binaries directory (defaults to `tools`)
+- `rdm4_path`, `texconv_path`, `filedb_reader_path` *(optional)* — explicit binary path overrides
 
 Paths may be relative (resolved from `config.json` location) or absolute.
 
@@ -109,5 +118,6 @@ Game-domain `Asset` subclasses live in `assetextractor/parsing/typed/`. Each sub
 ## Dependencies
 
 - Core: `lxml`, `Jinja2`, `Wand` (optional — only required if image conversion is needed)
+- Models extra (`--extra models`): `pygltflib`, `trimesh`, `Pillow`, `numpy` (external binaries `rdm4-bin`, `texconv`, `FileDBReader` installed via `setup_tools`)
 - Dev: `nox`, `pyright`, `ruff`, `uv`
 - Optional: Jupyter, analysis tools
