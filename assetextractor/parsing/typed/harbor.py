@@ -6,11 +6,12 @@ These comes from 'Objects' -> 'Buildings' -> 'Harbour'
 
 from __future__ import annotations
 
+from assetextractor.parsing.typed.common.building import AssetWithBuilding
 from assetextractor.parsing.typed.common.cost import AssetWithCosts
 from assetextractor.parsing.typed.common.maintenance import AssetWithMaintenance
 
 
-class BuildingHarborGroup(AssetWithCosts, AssetWithMaintenance):
+class BuildingHarborGroup(AssetWithCosts, AssetWithMaintenance, AssetWithBuilding):
     """Base group for assets categorized under 'Objects' -> 'Buildings' -> 'Harbour'."""
 
     pass

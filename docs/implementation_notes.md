@@ -10,11 +10,12 @@
 ## RDA Extraction
 
 - Uses `RDAConsole.exe` via subprocess.
-- Subprocess invocation must use `shell=True` with `CREATE_NEW_CONSOLE` to avoid console-handle errors.
+- Subprocess invocation spawns with `CREATE_NEW_CONSOLE` (RDAConsole requires a real console buffer). Do **not** use `shell=True`: `cmd.exe` mangles regex metacharacters like `|` in `--filter` patterns.
 - Extraction strategy:
   - All files from `config.rda`
-  - Icon files from `ui.rda` (filter `.*icon.*`)
-  - `.ifo` files from `graphics_*.rda` (filter `.*\.ifo$`)
+  - Icon files from `ui.rda` and `zz_patchfiles_*.rda`
+  - `.ifo`, `.cfg`, and `.prp` metadata from all base, DLC/CDLC graphics (`_graphics` in name), and numerically sorted `zz_patchfiles_*.rda` archives (filter `.*\.(ifo|cfg|prp)$`)
+  - On-demand `.rdm`/`.dds` extraction via `RDAExtractor.extract_paths()` with archive subdir routing, `(?i)` case-insensitive matching, and 6,000-character command-line chunking (never bulk-extract graphics archives).
 
 ## Attribute Parsing Pitfalls
 

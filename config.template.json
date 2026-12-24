@@ -1,5 +1,7 @@
 {
     "game_path": "C:/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Anno 117 - Pax Romana",
     "cache_path": ".cache",
-    "assetbrowser_dir": "results/assetbrowser"
+    "assetbrowser_dir": "results/assetbrowser",
+    "models_dir": "results/models",
+    "tools_dir": "tools"
 }

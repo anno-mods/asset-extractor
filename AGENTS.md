@@ -14,11 +14,12 @@ Four modules under `assetextractor/`:
    - `utils.py` — `Config` class for path management
    - `extract.py` — dynamic RDA extraction
 2. **Parsing** (`assetextractor/parsing/core/`) — reads XML files and reconstructs the hierarchical structure with full inheritance resolution.
-   - `templates.py` (asset structure / OOP-class analogue), `assets.py` (concrete instances), `properties.py` (nested building blocks), `attributes.py` (typed values), `common.py` (base classes), `texts.py` (localization), `uitext.py` (UI text mapping).
+   - `templates.py` (asset structure / OOP-class analogue), `assets.py` (concrete instances), `properties.py` (nested building blocks), `attributes.py` (typed values), `common.py` (base classes), `texts.py` (localization), `uitext.py` (UI text mapping), `building_size.py` (`.ifo` footprint and `.cfg` variation resolution).
    - `assetextractor/parsing/typed/` — optional **game-domain `Asset` subclasses** (Patron, LandUnit, OrnamentalBuilding, ProductionChain, …) that expose typed, computed views over the raw asset data. Registered by template name and auto-applied during `AssetCache.load()`, so `template.assets` returns the correct subclass. See `assetextractor/parsing/typed/README.md`.
-3. **Conversion** (`assetextractor/conversion/`) — generates excerpts (HTML, JSON) from parsed asset data.
+3. **Conversion** (`assetextractor/conversion/`) — generates excerpts (HTML, JSON, 3D models) from parsed asset data.
    - `assetbrowser/` — Jinja2 HTML converter; outputs to `config.assetbrowser_dir`; requires a `Config` passed to `Converter`.
-   - `statistics/` — item extraction and Google Sheets export, plus domain extractors that emit simplified JSON + icons: `patron_extractor.py` (`PatronExtractor`), `ornaments_extractor.py` (`OrnamentsExtractor`), `production_chain_extractor.py` (`ProductionChainExtractor`), `specialist_extractor.py` (`SpecialistExtractor`), `fertility_set_extractor.py` (`FertilitySetExtractor`), and `icon_processor.py` (`IconProcessor`, shared icon export). Each has a companion notebook (`patrons.ipynb`, `ornaments.ipynb`, `production_chains.ipynb`, `specialists.ipynb`).
+   - `statistics/` — item extraction and Google Sheets export, plus domain extractors that emit simplified JSON + icons: `patron_extractor.py` (`PatronExtractor`), `ornaments_extractor.py` (`OrnamentsExtractor`), `production_chain_extractor.py` (`ProductionChainExtractor`), `specialist_extractor.py` (`SpecialistExtractor`), `fertility_set_extractor.py` (`FertilitySetExtractor`), `building_extractor.py` (`BuildingExtractor`), and `icon_processor.py` (`IconProcessor`, shared icon export). Each has a companion notebook (`patrons.ipynb`, `ornaments.ipynb`, `production_chains.ipynb`, `specialists.ipynb`).
+   - `models/` — parallel 4-stage 3D model export pipeline (`.cfg`/`.rdm`/`.dds` → `.glb`/`.obj` via `rdm4-bin` and `texconv`). See `docs/buildings_and_models.md`.
 4. **Versioning** (`assetextractor/versioning/`) — tracks asset changes across game versions in SQLite (`versioning/anno117/assets.db`); supports snapshot, diff, export to CSV/JSON, and history queries.
 
 ## Topic Documentation
@@ -34,6 +35,7 @@ In-depth guides live under `docs/`. Read the relevant file before working on a t
 - Item sources (traders, tech, quests, expeditions) — `docs/item_sources.md`
 - Assembly factions (island takeover by faction support, seats, regions, modding) — `docs/assembly_factions.md`
 - API patterns (`find` / `find_value`, iteration, formatting) — `docs/api_patterns.md`
+- Buildings JSON & parallel 3D model export (`BuildingExtractor`, `export_models`, CLI reference) — `docs/buildings_and_models.md`
 - Typed asset subclasses (registry, writing a subclass, notebook re-wrapping) — `assetextractor/parsing/typed/README.md`
 - Test conventions — `tests/AGENTS.md`
 
@@ -55,6 +57,7 @@ Path → module: drop the `.py`, replace `/` with `.`. Example: `assetextractor/
 ### Parsing (`assetextractor/parsing/core/`)
 
 **common.py**
+
 - `NamedElement[CacheT]` — base class; `name`, `find()`, `find_value()`, `get()`, `full_path`, `property_path`
 - `Group[CacheT]` — container, `print_tree()`
 - `ElementCache[ElementT, GroupT]` — `add()`, `get()`, `find()`, `print_tree()`
@@ -62,6 +65,7 @@ Path → module: drop the `.py`, replace `/` with `.`. Example: `assetextractor/
 - `AttributeMissingError` — raised for missing XML attributes
 
 **attributes.py**
+
 - `parse_bool(text)` — Anno boolean parser
 - `Property` — nested property; `resolve_inheritance()`, `print_tree()`
 - `Attribute[CacheT, ValueT]` — base; `__call__()`, `is_compound`, `is_default`
@@ -77,24 +81,30 @@ Path → module: drop the `.py`, replace `/` with `.`. Example: `assetextractor/
 - `AttributeFactory` — `create()`, `create_default_node()`
 
 **properties.py**
+
 - `ValueDefinition`, `MetaProperty`, `PropertyGroup`, `MetaPropertyCache` — properties-toolone.xml metadata; `resolve_template_attributes()`
 
 **templates.py**
+
 - `WeightedReference`, `Template` (`add_instance()`, `assets`), `TemplateGroup`, `TemplateCache`
 
 **assets.py**
-- `Asset` — concrete instance; `guid`, `text`, `template`, `resolve_inheritance()`, `set_referenced_by()`, `print_tree()`, `short_description`, `long_description`, `buff_ui` (returns `list[BuffUI]`); `find_ref(path)` returns a resolved `Asset | None`. Subclass registry: `Asset._registry`, `__init_subclass__(template_names=...)`, classmethod `Asset.create(node, cache)`.
+
+- `Asset` — concrete instance; `guid`, `text`, `template`, `resolve_inheritance()`, `set_referenced_by()`, `print_tree()`, `short_description`, `long_description`, `buff_ui` (returns `list[BuffUI]`), `building_footprint` (cached `BuildingFootprint`), `building_size` (cached `(width, length)`); `find_ref(path)` returns a resolved `Asset | None`. Subclass registry: `Asset._registry`, `__init_subclass__(template_names=...)`, classmethod `Asset.create(node, cache)`.
 - `AssetGroup`, `AssetCache` — `resolve_inheritance()`, `resolve_references()`, `resolve_dlc_unlocks()`, static `load(config)`
 
 **attributes.py (additions)**
+
 - `AnnoColor` (dataclass: Anno signed-int ↔ RGBA/hex); `ColorAttribute.get_hex(color_mode="None")` → `#RRGGBBAA`, `ColorAttribute.get_rgba(...)` → `(r,g,b,a)`. `color_mode` ∈ `None|Deuteranopia|Protanopia|Tritanopia`.
 
 **texts.py**
+
 - `Text` — `id`, `values`, `has_html_escapes()`, `count_format_args()`, `format(list)`, `__call__()`
 - `TextCache` — loads texts_*.xml; `converter` property
 - `StandardTextConverter` — `__call__(text)` for language-specific output
 
 **uitext.py**
+
 - `UITextMapping` — dataclass: `text_id`, `text`, `icon`, `variants`
 - `BuffUI` — dataclass: `icon`, `text`, `value`, `literal`
 - `UITextCache` — `get_ui_text()`, `get_text_id()`, `get_buff_type_name()`, `format_buff_text()`, `create_buff_ui()`, `create_buff_ui_list()`, `create_buff_ui_dict()`, `create_buff_ui_flags()`
@@ -106,7 +116,8 @@ Game-domain `Asset` subclasses, each declaring `template_names=` so `Asset._regi
 ### Conversion (`assetextractor/conversion/`)
 
 - `assetbrowser/convert.py::Converter` — HTML asset browser; `render_elements()`, `render_overview()`, `run()`
-- `statistics/{patron,ornaments,production_chain,specialist,fertility_set}_extractor.py` — domain extractors emitting simplified JSON (`PatronExtractor`, `OrnamentsExtractor`, `ProductionChainExtractor`, `SpecialistExtractor`, `FertilitySetExtractor`); `statistics/icon_processor.py::IconProcessor` — shared icon export (`save_image`, mirrored/flattened path options)
+- `statistics/{patron,ornaments,production_chain,specialist,fertility_set,building}_extractor.py` — domain extractors emitting simplified JSON (`PatronExtractor`, `OrnamentsExtractor`, `ProductionChainExtractor`, `SpecialistExtractor`, `FertilitySetExtractor`, `BuildingExtractor`); `statistics/icon_processor.py::IconProcessor` — shared icon export (`save_image`, mirrored/flattened path options)
+- `models/{setup_tools,cfg_parser,dependency_resolver,rdm_converter,texture_converter,gltf_assembler,export_models}.py` — parallel 3D building model export pipeline (`.glb`/`.obj`); see `docs/buildings_and_models.md`
 
 ## Basic Setup
 
@@ -139,3 +150,11 @@ For UI-localized rarity/niche/etc., use the `ui_text_id` / `ui_icon_guid` proper
 ## Complete Example
 
 `assetextractor/conversion/statistics/extract_items.ipynb` demonstrates end-to-end item extraction: buff chains, functional effects, ItemWithBoost conditions, all source types, BuildingBuff/ShipBuff handling, CSV export.
+
+## Other Rules for Agents
+
+### Mandatory Post-Edit Commit Message Rule
+
+After creating, modifying, or deleting any code or configuration file, you MUST
+invoke the `commit-message` skill and follow its instructions to generate a
+commit message at the end of your chat response.

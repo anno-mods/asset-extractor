@@ -56,6 +56,7 @@ Merged from KingDarBoja's PR #7. Each reads a loaded `AssetCache` and emits simp
 | `production_chain_extractor.py` | `ProductionChainExtractor` | `production_chains.ipynb` |
 | `specialist_extractor.py` | `SpecialistExtractor` | `specialists.ipynb` |
 | `fertility_set_extractor.py` | `FertilitySetExtractor` | — |
+| `building_extractor.py` | `BuildingExtractor` | — |
 | `icon_processor.py` | `IconProcessor` (shared: `save_image`, mirrored/flattened path options) | — |
 
 Typical usage (see the companion notebook for the full flow):
@@ -81,11 +82,11 @@ The **working**, currently-used item extractor is `item_extractor.py` (`ItemExtr
 
 ### Overview
 
-The building size calculator (`calculator/building-sizes.py`) extracts building footprint dimensions from Anno 117 game files (.ifo files) and exports them to JSON format.
+The core building footprint and `.cfg` variation logic now lives in `assetextractor/parsing/core/building_size.py` and is exposed via cached `Asset.building_footprint` and `Asset.building_size` properties. `calculator/building-sizes.py` delegates to `Asset.building_footprint` and recursively traverses `Group.subgroups` (including `Factories` and `Harbor`).
 
 **Location**: `assetextractor/conversion/calculator/building-sizes.py`
 
-**Output**: `building-sizes.json` - Maps building GUIDs to (width, height) tuples
+**Output**: `results/planner/building-sizes.json` - Maps building GUIDs to (width, length) tuples
 
 ### Running the Calculator
 
@@ -306,3 +307,16 @@ After the full strategy set (S1–S9) is applied, the remaining known-limitation
   - **148428** ("Gift of Slaves PopulationBuff"): parent Effect 148427 uses a base-game pirate icon, not referenced by any building or tech
 - `items`: 1 undetectable item:
   - **155088** ("PLACEHOLDER Specialist Diver for Main Story"): placeholder with base-game icon and no DLC prefix in name
+
+---
+
+## 3D Model Export Pipeline (`models/`)
+
+Extracts on-demand `.rdm`/`.dds` assets and converts all visual variations of player-buildable buildings (including prop sub-`.cfg` files) to web-ready `.glb` (default) or `.obj` (+ `material.mtl`) models using a race-free 4-stage parallel pipeline:
+
+1. **Parse** (`cfg_parser.py`): Concurrent `.cfg` parsing via `ThreadPoolExecutor` + shared lock-guarded XML cache.
+2. **Extract** (`dependency_resolver.py`): Sequential two-pass targeted RDA extraction (preserves `zz_patchfiles_*` order).
+3. **Convert** (`rdm_converter.py`, `texture_converter.py`): Deduplicated parallel `rdm4-bin.exe` and `texconv.exe` subprocesses with per-path locks.
+4. **Assemble** (`gltf_assembler.py`, `export_models.py`): `ProcessPoolExecutor` with process-local converters/material caches writing disjoint per-variation outputs (inline fast path for `workers == 1` or 1 item).
+
+Full setup, CLI flags, PBR channel notes, and recipes are documented in `docs/buildings_and_models.md`.

@@ -5,11 +5,17 @@ This directory contains various converters that transform parsed Anno game data 
 ## Available Converters
 
 ### Statistics (`statistics/`)
-**Purpose:** Simple extraction and saving of asset data. E.g. need buffs and trade prices.
+**Purpose:** Simple extraction and saving of asset data (items, patrons, ornaments, production chains, specialists, fertility sets, and player-buildable buildings with `.ifo` sizes).
 `item_extractor` is an advanced example that processes pools, buff attributes and trigger conditions. Since the code is AI generated it is very lengthy.
+`building_extractor.py` exports all player-buildable buildings with `.ifo` dimensions and 3D model URLs.
 
 **What you can learn:**
 - Recursive attribute traversal techniques while avoiding infinite loops (ReferenceAttribute handling)
+
+### Models (`models/`)
+**Purpose:** Parallel 4-stage pipeline that extracts required `.rdm`/`.dds` files on demand, converts meshes via `rdm4-bin` and textures via `texconv`, packs glTF 2.0 PBR materials, and exports web-ready `.glb` (default) or `.obj` (+ `material.mtl`) models across all visual variations and props.
+
+See [docs/buildings_and_models.md](../../docs/buildings_and_models.md) for full setup, CLI reference, and pipeline architecture.
 
 ### Asset Browser (`assetbrowser/`)
 **Purpose:** Generates interactive HTML pages for browsing game assets and templates.
@@ -31,9 +37,11 @@ This directory contains various converters that transform parsed Anno game data 
 
 ## Usage Examples
 
-Each converter can be run independently:
-- **Asset Browser**: `uv run assetextractor/conversion/assetbrowser/convert.py`
+Each converter can be run independently as a module from the repository root:
+- **Asset Browser**: `uv run python main.py`
 - **Calculator**: Open and run `calculator/conversion_calculator.ipynb`
 - **Statistics**: Open and run notebooks in `statistics/` directory
+- **Buildings JSON**: `uv run python -m assetextractor.conversion.statistics.building_extractor --output results/tables/buildings_en.json`
+- **3D Model Export**: `uv run python -m assetextractor.conversion.models.export_models --output results/models --format glb --workers 4`
 
-See individual converter directories for specific usage instructions and examples.
+See individual converter directories and [docs/buildings_and_models.md](../../docs/buildings_and_models.md) for detailed usage instructions.
