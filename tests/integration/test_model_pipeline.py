@@ -11,9 +11,15 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import trimesh
+from PIL import Image
 from pygltflib import GLTF2  # type: ignore[import-untyped]
+from trimesh.visual import TextureVisuals
+from trimesh.visual.material import PBRMaterial
 
 from assetextractor.conversion.models.cfg_parser import (
+    MaterialDef,
+    MeshNode,
+    SceneGraph,
     make_transform_matrix,
     parse_cfg_scene,
     resolve_rdm_rel_path,
@@ -21,7 +27,12 @@ from assetextractor.conversion.models.cfg_parser import (
     texture_dds_candidates,
 )
 from assetextractor.conversion.models.export_models import export_building_models
-from assetextractor.conversion.models.gltf_assembler import _ensure_vertex_normals
+from assetextractor.conversion.models.gltf_assembler import (
+    _ensure_vertex_normals,
+    assemble_scene,
+    export_assembled_scene,
+    sanitize_material_name,
+)
 from assetextractor.conversion.models.rdm_converter import RdmConverter
 from assetextractor.conversion.models.setup_tools import resolve_tool_paths
 from assetextractor.conversion.models.texture_converter import (
@@ -244,10 +255,10 @@ def test_ensure_vertex_normals_and_cache_preservation() -> None:
     verts = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]], dtype=np.float64)
     faces = np.array([[0, 1, 2]], dtype=np.int64)
     mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
-    mesh_cache: dict[str, Any] = mesh._cache.cache  # type: ignore[reportUnknownMemberType]
-    assert "vertex_normals" not in mesh_cache
+    assert "vertex_normals" not in mesh._cache.cache  # type: ignore[reportUnknownMemberType]
 
     _ensure_vertex_normals(mesh)
+    mesh_cache: dict[str, Any] = mesh._cache.cache  # type: ignore[reportUnknownMemberType]
     assert "vertex_normals" in mesh_cache
     vn = np.asarray(mesh_cache["vertex_normals"], dtype=np.float64)
     assert vn.shape == (3, 3)
@@ -260,6 +271,156 @@ def test_ensure_vertex_normals_and_cache_preservation() -> None:
     _ensure_vertex_normals(copied)
     copied_cache: dict[str, Any] = copied._cache.cache  # type: ignore[reportUnknownMemberType]
     assert np.allclose(np.asarray(copied_cache["vertex_normals"], dtype=np.float64), custom)
+
+
+def test_sanitize_material_name() -> None:
+    """Ensure illegal Windows filename characters (e.g. '<Default Material>') are sanitized."""
+    assert sanitize_material_name("<Default Material>") == "_Default Material_"
+    assert sanitize_material_name('a:b/c\\d*e?"f|g') == "a_b_c_d_e__f_g"
+    assert sanitize_material_name("...") == "material"
+
+
+def test_assemble_scene_instancing_and_material_dedup(tmp_path: Path) -> None:
+    """Verify repeated mesh+material pairs share one geometry and colliding material names deduplicate."""
+    box = trimesh.creation.box()  # type: ignore[reportUnknownMemberType]
+    box.visual = TextureVisuals(material=PBRMaterial(name="base"))
+    box_glb = tmp_path / "prop.glb"
+    box_glb.write_bytes(bytes(box.export(file_type="glb")))  # type: ignore[arg-type]
+
+    mat_a = MaterialDef(name="<Default Material>", shader_id="8", diffuse_tex=None)
+    mat_b = MaterialDef(name="_Default Material_", shader_id="8", diffuse_tex=None)
+    sg = SceneGraph(
+        cfg_path="test.cfg",
+        meshes=[
+            MeshNode(
+                name="prop",
+                rdm_path="data/prop.rdm",
+                transform=make_transform_matrix(position=(0.0, 0.0, 0.0)),
+                materials=(mat_a,),
+                source_cfg="test.cfg",
+            ),
+            MeshNode(
+                name="prop",
+                rdm_path="data/prop.rdm",
+                transform=make_transform_matrix(position=(2.0, 0.0, 0.0)),
+                materials=(mat_a,),
+                source_cfg="test.cfg",
+            ),
+            MeshNode(
+                name="prop",
+                rdm_path="data/prop.rdm",
+                transform=make_transform_matrix(position=(4.0, 0.0, 0.0)),
+                materials=(mat_b,),
+                source_cfg="test.cfg",
+            ),
+        ],
+    )
+
+    class _FakeRdm:
+        def convert(self, _path: str) -> Path:
+            return box_glb
+
+    class _FakeTex:
+        def build_pbr_data(self, _mat: MaterialDef) -> tuple[None, None, None, str]:
+            return (None, None, None, "OPAQUE")
+
+    scene, added, skipped = assemble_scene(sg, _FakeRdm(), _FakeTex())  # type: ignore[arg-type]
+    assert added == 3
+    assert skipped == 0
+    # 3 nodes placed, only 2 unique geometries (mat_a shared twice + mat_b once)
+    assert len(list(scene.graph.nodes_geometry)) == 3
+    assert len(scene.geometry) == 2  # type: ignore[reportUnknownArgumentType, reportUnknownMemberType]
+
+    # Export to GLB and confirm instancing is preserved (2 meshes, 3 nodes, unique sanitized material names)
+    out_glb = tmp_path / "instanced.glb"
+    out_glb.write_bytes(bytes(scene.export(file_type="glb", include_normals=True, unitize_normals=True)))  # type: ignore[arg-type]
+    gltf: Any = GLTF2().load(str(out_glb))  # type: ignore[no-untyped-call]
+    assert len(gltf.meshes) == 2
+    assert len(gltf.nodes) == 3
+    mat_names = [m.name for m in gltf.materials]
+    assert len(set(mat_names)) == 2
+    assert all("<" not in n and ">" not in n for n in mat_names)
+
+
+def test_export_assembled_scene_streaming_obj_and_glb(tmp_path: Path) -> None:
+    """Verify streaming OBJ export writes all transformed instances, normals, MTL, and unique PNGs."""
+    box = trimesh.creation.box()  # type: ignore[reportUnknownMemberType]
+    box.visual = TextureVisuals(material=PBRMaterial(name="base"))
+    box_glb = tmp_path / "prop.glb"
+    box_glb.write_bytes(bytes(box.export(file_type="glb")))  # type: ignore[arg-type]
+
+    mat_a = MaterialDef(name="<Default Material>", shader_id="8", diffuse_tex="a.tga")
+    mat_b = MaterialDef(name="_Default Material_", shader_id="8", diffuse_tex="b.tga")
+    sg = SceneGraph(
+        cfg_path="test.cfg",
+        meshes=[
+            MeshNode(
+                name="prop",
+                rdm_path="data/prop.rdm",
+                transform=make_transform_matrix(position=(0.0, 0.0, 0.0)),
+                materials=(mat_a,),
+                source_cfg="test.cfg",
+            ),
+            MeshNode(
+                name="prop",
+                rdm_path="data/prop.rdm",
+                transform=make_transform_matrix(position=(2.0, 0.0, 0.0)),
+                materials=(mat_a,),
+                source_cfg="test.cfg",
+            ),
+            MeshNode(
+                name="prop",
+                rdm_path="data/prop.rdm",
+                transform=make_transform_matrix(position=(4.0, 0.0, 0.0)),
+                materials=(mat_b,),
+                source_cfg="test.cfg",
+            ),
+        ],
+    )
+
+    tex_a = Image.new("RGBA", (4, 4), (255, 0, 0, 255))
+    tex_b = Image.new("RGBA", (4, 4), (0, 255, 0, 128))
+
+    class _FakeRdm:
+        def convert(self, _path: str) -> Path:
+            return box_glb
+
+    class _FakeTex:
+        def build_pbr_data(self, mat: MaterialDef) -> tuple[Image.Image, None, None, str]:
+            if mat.diffuse_tex == "a.tga":
+                return (tex_a, None, None, "OPAQUE")
+            return (tex_b, None, None, "MASK")
+
+    out_dir = tmp_path / "out"
+    res = export_assembled_scene(
+        sg,
+        _FakeRdm(),  # type: ignore[arg-type]
+        _FakeTex(),  # type: ignore[arg-type]
+        out_dir,
+        "streaming_test",
+        export_format="both",
+    )
+
+    assert res.glb_path is not None and res.glb_path.exists()
+    gltf: Any = GLTF2().load(str(res.glb_path))  # type: ignore[no-untyped-call]
+    assert len(gltf.meshes) == 2
+    assert len(gltf.nodes) >= 3
+
+    assert res.obj_path is not None and res.obj_path.exists()
+    obj_lines = res.obj_path.read_text(encoding="utf-8").splitlines()
+    assert sum(1 for line in obj_lines if line.startswith("o ")) == 3
+    assert sum(1 for line in obj_lines if line.startswith("v ")) == 24
+    assert any(line.startswith("vn ") for line in obj_lines)
+    assert any(line.startswith("f ") for line in obj_lines)
+
+    mtl_path = res.obj_path.parent / "material.mtl"
+    assert mtl_path.exists()
+    mtl_text = mtl_path.read_text(encoding="utf-8")
+    assert "map_Kd _Default Material_.png" in mtl_text
+    assert "map_Kd _Default Material__1.png" in mtl_text
+    assert "map_d _Default Material__1.png" in mtl_text
+    assert (res.obj_path.parent / "_Default Material_.png").exists()
+    assert (res.obj_path.parent / "_Default Material__1.png").exists()
 
 
 def test_export_bakery_glb_and_obj(assets: AssetCache, config: Config, tmp_path: Path) -> None:

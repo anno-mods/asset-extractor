@@ -23,6 +23,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import gc
 import os
 import sys
 import threading
@@ -32,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from assetextractor.conversion.models.cfg_parser import MaterialDef, SceneGraph, parse_cfg_scene
+from assetextractor.conversion.models.cfg_parser import SceneGraph, parse_cfg_scene
 from assetextractor.conversion.models.dependency_resolver import ensure_scene_dependencies
 from assetextractor.conversion.models.gltf_assembler import AssemblyResult, ExportFormat, export_assembled_scene
 from assetextractor.conversion.models.rdm_converter import RdmConverter
@@ -45,12 +46,17 @@ from assetextractor.parsing.core.building_size import resolve_building_cfg_varia
 
 if TYPE_CHECKING:
     from lxml import etree
-    from trimesh.visual.material import PBRMaterial
+
+
+# Variations with >= 400 meshes (e.g. Colosseum, Hippodrome) can consume multiple GB per worker
+# during GLB/OBJ serialization, so we cap their concurrency to avoid exhausting system RAM.
+_HEAVY_MESH_THRESHOLD = 400
+_MAX_HEAVY_WORKERS = 2
 
 
 def default_worker_count() -> int:
     """Return a conservative default worker count capped for memory safety."""
-    return max(1, min(os.cpu_count() or 4, 8))
+    return max(1, min(os.cpu_count() or 4, 4))
 
 
 @dataclass(frozen=True)
@@ -67,24 +73,28 @@ class _ExportTask:
 
 @dataclass
 class _WorkerContext:
-    """Process-local converters and PBR material cache reused across variations."""
+    """Process-local converters reused across variations."""
 
     rdm_converter: RdmConverter
     tex_converter: TextureConverter
-    material_cache: dict[MaterialDef, PBRMaterial]
 
 
 _worker_ctx: _WorkerContext | None = None
 
 
 def _init_export_worker(rdm4_bin: Path, texconv_path: Path, cache_path: Path, max_tex_size: int | None) -> None:
-    """Initialize process-local converters and material cache inside a worker process."""
+    """Initialize process-local converters inside a worker process."""
     global _worker_ctx
     _worker_ctx = _WorkerContext(
         rdm_converter=RdmConverter(rdm4_bin, cache_path),
         tex_converter=TextureConverter(texconv_path, cache_path, max_tex_size=max_tex_size),
-        material_cache={},
     )
+
+
+def _format_exception(exc: Exception) -> str:
+    """Include exception class name so empty exceptions like MemoryError() stay informative."""
+    detail = str(exc)
+    return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
 
 def _export_variation_worker(task: _ExportTask) -> tuple[int, int, str, AssemblyResult | None, str | None]:
@@ -99,11 +109,13 @@ def _export_variation_worker(task: _ExportTask) -> tuple[int, int, str, Assembly
             task.output_dir,
             task.stem,
             export_format=task.export_format,
-            material_cache=_worker_ctx.material_cache,
+            material_cache=None,
         )
         return (task.guid, task.variation_index, task.stem, res, None)
     except Exception as e:
-        return (task.guid, task.variation_index, task.stem, None, str(e))
+        return (task.guid, task.variation_index, task.stem, None, _format_exception(e))
+    finally:
+        gc.collect()
 
 
 def _collect_unique_assets(work_items: list[tuple[Asset, int, SceneGraph]]) -> tuple[list[str], list[str]]:
@@ -302,7 +314,6 @@ def export_building_models(
             print(f"  [{pos}/{total}] [EMPTY] {stem} ({res.skipped_meshes} skipped)")
 
     if effective_workers == 1 or total <= 1:
-        material_cache: dict[MaterialDef, PBRMaterial] = {}
         for pos, task in enumerate(tasks, start=1):
             try:
                 res = export_assembled_scene(
@@ -312,22 +323,62 @@ def export_building_models(
                     task.output_dir,
                     task.stem,
                     export_format=task.export_format,
-                    material_cache=material_cache,
+                    material_cache=None,
                 )
                 _record(pos, task.guid, task.variation_index, task.stem, res, None)
             except Exception as e:
-                _record(pos, task.guid, task.variation_index, task.stem, None, str(e))
+                _record(pos, task.guid, task.variation_index, task.stem, None, _format_exception(e))
+            finally:
+                gc.collect()
     else:
-        pool_size = min(effective_workers, total)
-        with ProcessPoolExecutor(
-            max_workers=pool_size,
-            initializer=_init_export_worker,
-            initargs=(tools.rdm4_bin, tools.texconv, config.cache_path, max_tex_size),
-        ) as pool:
-            futures = [pool.submit(_export_variation_worker, task) for task in tasks]
-            for pos, fut in enumerate(as_completed(futures), start=1):
-                guid, idx, stem, res, err = fut.result()
-                _record(pos, guid, idx, stem, res, err)
+        normal_tasks = [t for t in tasks if len(t.scene_graph.meshes) < _HEAVY_MESH_THRESHOLD]
+        heavy_tasks = [t for t in tasks if len(t.scene_graph.meshes) >= _HEAVY_MESH_THRESHOLD]
+        pos = 0
+
+        if normal_tasks:
+            pool_size = min(effective_workers, len(normal_tasks))
+            with ProcessPoolExecutor(
+                max_workers=pool_size,
+                initializer=_init_export_worker,
+                initargs=(tools.rdm4_bin, tools.texconv, config.cache_path, max_tex_size),
+            ) as pool:
+                futures = [pool.submit(_export_variation_worker, task) for task in normal_tasks]
+                for fut in as_completed(futures):
+                    pos += 1
+                    guid, idx, stem, res, err = fut.result()
+                    _record(pos, guid, idx, stem, res, err)
+
+        if heavy_tasks:
+            heavy_pool_size = min(effective_workers, _MAX_HEAVY_WORKERS, len(heavy_tasks))
+            if heavy_pool_size == 1:
+                for task in heavy_tasks:
+                    pos += 1
+                    try:
+                        res = export_assembled_scene(
+                            task.scene_graph,
+                            rdm_converter,
+                            tex_converter,
+                            task.output_dir,
+                            task.stem,
+                            export_format=task.export_format,
+                            material_cache=None,
+                        )
+                        _record(pos, task.guid, task.variation_index, task.stem, res, None)
+                    except Exception as e:
+                        _record(pos, task.guid, task.variation_index, task.stem, None, _format_exception(e))
+                    finally:
+                        gc.collect()
+            else:
+                with ProcessPoolExecutor(
+                    max_workers=heavy_pool_size,
+                    initializer=_init_export_worker,
+                    initargs=(tools.rdm4_bin, tools.texconv, config.cache_path, max_tex_size),
+                ) as pool:
+                    futures = [pool.submit(_export_variation_worker, task) for task in heavy_tasks]
+                    for fut in as_completed(futures):
+                        pos += 1
+                        guid, idx, stem, res, err = fut.result()
+                        _record(pos, guid, idx, stem, res, err)
 
     t_assemble = time.perf_counter() - t_assemble_start
     t_total = time.perf_counter() - t_total_start

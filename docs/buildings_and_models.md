@@ -120,7 +120,7 @@ uv run python -m assetextractor.conversion.models.export_models [OPTIONS]
 | `--output OUTPUT` | `config.models_dir` or `results/models` | Output directory for exported models. |
 | `--format {glb,obj,both}` | `glb` | Output 3D format (`.glb`, `.obj` + `material.mtl`, or both). |
 | `--max-tex-size MAX_TEX_SIZE` | `1024` | Maximum texture dimension in pixels (`0` disables resizing). |
-| `--workers WORKERS` | `min(cpu_count, 8)` | Parallel worker count (`1` disables parallelism). |
+| `--workers WORKERS` | `min(cpu_count, 4)` | Parallel worker count (`1` disables parallelism). |
 | `--guids [GUIDS ...]` | `None` | Optional subset of building GUIDs to export. |
 | `--templates [TEMPLATES ...]` | `None` | Optional template name filter (e.g., `Production`). |
 | `--limit LIMIT` | `None` | Optional maximum number of buildings to export. |
@@ -210,7 +210,7 @@ Because multiple buildings share prop `.cfg` files, `.rdm` meshes, and `.dds` te
 3. **Stage 3 — Batch Subprocess Conversion (`ThreadPoolExecutor`)**
    Deduplicates all unique `.rdm` meshes and resolved `.dds` textures, then invokes `rdm4-bin.exe` (`RdmConverter.convert_many`) and `texconv.exe` (`TextureConverter.decode_many`) concurrently with per-path locks. Outputs are cached under `.cache/_converted_rdm/` and `.cache/_converted_tex/`.
 4. **Stage 4 — Variation Assembly & Export (`ProcessPoolExecutor`)**
-   Assembles disjoint per-variation outputs across worker processes, each with its own `RdmConverter`, `TextureConverter`, and reusable `material_cache`. Runs inline in the main process when `workers == 1` or only 1 variation is requested (avoiding Windows `spawn` overhead). Live progress prints via `as_completed()`, per-variation errors are isolated without aborting the batch, and total timing prints as `parse / extract / convert / assemble / total`.
+   Assembles disjoint per-variation outputs across worker processes, each with its own `RdmConverter` and `TextureConverter`. Materials are cached only within each variation (and freed with `gc.collect()` afterward), and repeated mesh+material placements are instanced so heavy wonders stay within memory limits. Runs inline in the main process when `workers == 1` or only 1 variation is requested (avoiding Windows `spawn` overhead). Live progress prints via `as_completed()`, per-variation errors are isolated without aborting the batch, and total timing prints as `parse / extract / convert / assemble / total`.
 
 > **Tip:** For small warm-cache batches (1–2 buildings), `--workers 1` can be slightly faster than spawning worker processes on Windows. Parallel execution pays off on multi-variation buildings and full exports (e.g., 9 variations / 853 meshes exported in ~19.5s with `--workers 4`).
 
