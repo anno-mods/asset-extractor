@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import typing as t
 from contextlib import suppress
+from functools import cached_property
 
 import lxml.etree as et
 
@@ -25,6 +26,7 @@ if t.TYPE_CHECKING:
     from pathlib import Path
 
     from assetextractor.extraction.utils import Config
+    from assetextractor.parsing.core.building_size import BuildingFootprint
 
 
 class Asset(NamedElement["AssetCache"]):
@@ -311,6 +313,18 @@ class Asset(NamedElement["AssetCache"]):
 
     def __str__(self) -> str:
         return self.short_description
+
+    @cached_property
+    def building_footprint(self) -> BuildingFootprint:
+        """Compute and cache the building footprint and bounds from its .ifo file."""
+        from assetextractor.parsing.core.building_size import compute_building_footprint
+
+        return compute_building_footprint(self)
+
+    @cached_property
+    def building_size(self) -> tuple[int, int]:
+        """Return the cached (width, length) building grid size."""
+        return self.building_footprint.size
 
     @property
     def buff_ui(self) -> list["BuffUI"]:

@@ -219,8 +219,9 @@ $RECYCLE.BIN/
 # Cached game files
 .cache*
 
-# RDAConsole
+# RDAConsole & downloaded 3D model conversion tools
 RDAConsole/
+tools/
 
 # Jupyter Notebooks
 *.ipynb

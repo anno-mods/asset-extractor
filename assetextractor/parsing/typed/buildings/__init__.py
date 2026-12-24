@@ -5,8 +5,8 @@ This file ensures that all modules within the 'buildings' directory are
 correctly discovered and registered during the package initialization phase.
 """
 
-# from .aqueduct import *
-from .buildings import *
+from .buildings import *  # noqa: I001 - must load base class before subclasses
+from .aqueduct import *
 from .hippodrome_building import *
 from .mini_institution_building import *
 from .ornamental_building import *

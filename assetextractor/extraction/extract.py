@@ -4,19 +4,27 @@ Dynamic extraction script for Anno RDA files using RDAConsole.exe.
 
 This script extracts:
 - All files from config.rda
-- All files with paths containing "icon" from ui.rda
-- All *.ifo files from all graphics_*.rda files
+- All icon files from ui.rda and patch RDAs
+- All *.ifo, *.cfg, and *.prp files from all base, DLC, and patch graphics RDA files
+
+Also provides targeted on-demand extraction (`RDAExtractor.extract_paths`) for
+fetching only the specific .rdm and .dds files required by selected buildings.
 
 Usage:
-    python extract.py [config_path]
+    uv run python -m assetextractor.extraction.extract [config_path]
 """
 
+import re
 import subprocess
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 from typing import List, TypedDict
 
 from assetextractor.extraction.utils import Config
+
+# Safe upper bound on total command-line length for Windows CreateProcess (~32 KB limit).
+_MAX_CMD_LENGTH = 6000
 
 
 class RDAFileGroups(TypedDict):
@@ -24,6 +32,17 @@ class RDAFileGroups(TypedDict):
     ui: list[Path]
     graphics: list[Path]
     patches: list[Path]
+
+
+def _patch_sort_key(rda_file: Path) -> tuple[int, str]:
+    """Sort zz_patchfiles_*.rda numerically so later patches always overwrite earlier ones."""
+    match = re.search(r"(\d+)$", rda_file.stem.lower())
+    return (int(match.group(1)) if match else 0, rda_file.stem.lower())
+
+
+def _normalize_rel_path(path: str | Path) -> str:
+    """Normalize a game-relative path to lowercase POSIX form without leading slashes."""
+    return str(path).replace("\\", "/").lstrip("/").lower()
 
 
 class RDAExtractor:
@@ -59,18 +78,19 @@ class RDAExtractor:
 
         rda_files: RDAFileGroups = {"config": [], "ui": [], "graphics": [], "patches": []}
 
-        for rda_file in self.main_data_path.glob("*.rda"):
+        for rda_file in sorted(self.main_data_path.glob("*.rda")):
             name = rda_file.stem.lower()
             if name == "config" or name == "data33":  # data33 is last rda file of Anno 1800
                 rda_files["config"].append(rda_file)
             elif name == "ui":
                 rda_files["ui"].append(rda_file)
-            elif name.startswith("graphics") or name == "shared_configs":
+            elif name.startswith("graphics") or name == "shared_configs" or "_graphics" in name:
                 rda_files["graphics"].append(rda_file)
-            # Patch files do contain UI (icons) folders.
+            # Patch files contain updated UI icons, metadata (.ifo/.cfg/.prp), and patched assets.
             elif name.startswith("zz_patchfiles"):
                 rda_files["patches"].append(rda_file)
 
+        rda_files["patches"].sort(key=_patch_sort_key)
         return rda_files
 
     def run_rda_console(self, args: List[str]) -> bool:
@@ -138,9 +158,9 @@ class RDAExtractor:
 
         return self.run_rda_console(args)
 
-    def extract_graphics_ifo(self, rda_file: Path) -> bool:
-        """Extract *.ifo files from graphics RDA files."""
-        print(f"\nExtracting .ifo files from {rda_file.name}...")
+    def extract_graphics_metadata(self, rda_file: Path) -> bool:
+        """Extract *.ifo, *.cfg, and *.prp files from graphics or patch RDA files."""
+        print(f"\nExtracting .ifo/.cfg/.prp files from {rda_file.name}...")
 
         output_dir = self.config.cache_path
         args = [
@@ -148,13 +168,162 @@ class RDAExtractor:
             "-f",
             str(rda_file),
             "-y",  # Overwrite without prompting
+            "-n",  # Suppress per-file RDA explorer output for speed
             "-o",
             str(output_dir),
             "--filter",
-            r".*\.ifo$",  # Regex filter for .ifo files
+            r".*\.(ifo|cfg|prp)$",
         ]
 
         return self.run_rda_console(args)
+
+    def extract_graphics_ifo(self, rda_file: Path) -> bool:
+        """Extract graphics metadata (.ifo, .cfg, .prp) from a graphics RDA file."""
+        return self.extract_graphics_metadata(rda_file)
+
+    def _candidate_rdas_for_prefix(self, prefix: str, rda_files: RDAFileGroups) -> list[Path]:
+        """Map a normalized relative-path prefix (e.g. 'data/dlc03') to candidate RDAs."""
+        graphics = rda_files["graphics"]
+        patches = rda_files["patches"]
+        by_stem = {r.stem.lower(): r for r in graphics}
+
+        if prefix.startswith("data/dlc") or prefix.startswith("data/cdlc"):
+            # Extract pack token like "dlc03" or "cdlc01"
+            parts = prefix.split("/")
+            pack = parts[1] if len(parts) > 1 else ""
+            matched = [r for r in graphics if r.stem.lower().startswith(f"{pack}_graphics")]
+            if matched:
+                return [*matched, *patches]
+
+        if prefix.startswith("data/ui"):
+            return [*rda_files["ui"], *patches]
+
+        # Narrow base graphics paths to their matching archive when unambiguous.
+        if prefix.startswith("data/base/graphics/"):
+            subdir = prefix.split("/", 3)[3]
+            direct_map = {
+                "roman": ["graphics_roman", "graphics_skins", "graphics_library"],
+                "celtic": ["graphics_celtic", "graphics_skins", "graphics_library"],
+                "roman_celtic": ["graphics_roman_celtic", "graphics_skins", "graphics_library"],
+                "library": ["graphics_library", "graphics_misc", "graphics_engine"],
+                "engine": ["graphics_engine", "graphics_misc"],
+                "misc": ["graphics_misc", "graphics_library"],
+                "skins": ["graphics_skins", "graphics_roman", "graphics_celtic"],
+            }
+            if subdir in direct_map:
+                matched = [by_stem[s] for s in direct_map[subdir] if s in by_stem]
+                if matched:
+                    return [*matched, *patches]
+
+        # Base / shared fallback: exclude portrait and ui archives for speed.
+        base_graphics = [
+            r
+            for r in graphics
+            if r.stem.lower() not in {"graphics_portrait", "graphics_ui"} and "_graphics" not in r.stem.lower()
+        ]
+        return [*base_graphics, *patches]
+
+    def _bucket_key_for_path(self, rel_path: str) -> str:
+        """Return the archive routing bucket for a normalized game-relative path."""
+        parts = rel_path.split("/")
+        if len(parts) >= 2 and parts[0] == "data":
+            second = parts[1]
+            if second.startswith("dlc") or second.startswith("cdlc") or second == "ui":
+                return f"data/{second}"
+            if second == "base" and len(parts) >= 4 and parts[2] == "graphics":
+                return f"data/base/graphics/{parts[3]}"
+        return "data/base"
+
+    def _chunk_paths_for_filter(self, paths: list[str], base_cmd_len: int) -> list[str]:
+        """Split escaped paths into case-insensitive regex chunks under _MAX_CMD_LENGTH."""
+        chunks: list[str] = []
+        current: list[str] = []
+        current_len = base_cmd_len + 10  # overhead for "(?i)^(?:)$"
+
+        for rel_path in paths:
+            escaped = re.escape(rel_path)
+            addition = len(escaped) + (1 if current else 0)
+            if current and current_len + addition > _MAX_CMD_LENGTH:
+                chunks.append(f"(?i)^(?:{'|'.join(current)})$")
+                current = [escaped]
+                current_len = base_cmd_len + 10 + len(escaped)
+            else:
+                current.append(escaped)
+                current_len += addition
+
+        if current:
+            chunks.append(f"(?i)^(?:{'|'.join(current)})$")
+
+        return chunks
+
+    def extract_paths(self, rel_paths: Iterable[str | Path], *, force: bool = False) -> bool:
+        """Extract only the specified game-relative files (e.g., .rdm, .dds) on demand.
+
+        Parameters
+        ----------
+        rel_paths : Iterable[str | Path]
+            Game-relative paths starting with ``data/...``.
+        force : bool, optional
+            Re-extract even if the file already exists under ``config.cache_path``.
+
+        Returns
+        -------
+        bool
+            True if all extraction commands succeeded.
+        """
+        normalized_unique = sorted({_normalize_rel_path(p) for p in rel_paths if str(p).strip()})
+        if not normalized_unique:
+            return True
+
+        missing: list[str] = []
+        for rel in normalized_unique:
+            if force or not (self.config.cache_path / rel).exists():
+                missing.append(rel)
+
+        if not missing:
+            return True
+
+        if not self.check_rda_console():
+            return False
+
+        rda_files = self.find_rda_files()
+        if not any(rda_files.values()):
+            print(f"No RDA files found in {self.main_data_path}")
+            return False
+
+        # Group missing paths per target RDA archive to avoid scanning unrelated 20 GB RDAs.
+        rda_to_paths: dict[Path, list[str]] = {}
+        for rel in missing:
+            bucket = self._bucket_key_for_path(rel)
+            for rda in self._candidate_rdas_for_prefix(bucket, rda_files):
+                rda_to_paths.setdefault(rda, []).append(rel)
+
+        # Preserve deterministic ordering: base/DLC graphics first, then sorted patch RDAs.
+        ordered_rdas = sorted(
+            rda_to_paths.keys(),
+            key=lambda p: (1 if p.stem.lower().startswith("zz_patchfiles") else 0, _patch_sort_key(p)),
+        )
+
+        print(f"Targeted extraction: {len(missing)} missing file(s) across {len(ordered_rdas)} RDA archive(s).")
+        success = True
+        for rda in ordered_rdas:
+            # Filter out files that an earlier archive already extracted (unless force=True).
+            paths_for_rda = [
+                p for p in sorted(set(rda_to_paths[rda])) if force or not (self.config.cache_path / p).exists()
+            ]
+            # Still scan patch RDAs for already-requested paths so patches override base files.
+            if rda.stem.lower().startswith("zz_patchfiles"):
+                paths_for_rda = sorted(set(rda_to_paths[rda]))
+            if not paths_for_rda:
+                continue
+
+            base_args = ["extract", "-f", str(rda), "-y", "-n", "-o", str(self.config.cache_path), "--filter"]
+            base_len = len(str(self.rda_console_path)) + sum(len(a) + 3 for a in base_args)
+            for regex in self._chunk_paths_for_filter(paths_for_rda, base_len):
+                if not self.run_rda_console([*base_args, regex]):
+                    success = False
+
+        return success
 
     def extract_all(self) -> bool:
         """Run complete extraction process."""
@@ -181,14 +350,16 @@ class RDAExtractor:
             if not self.extract_ui_icons(ui_rda):
                 success = False
 
-        # Extract .ifo files from graphics RDA files
+        # Extract .ifo/.cfg/.prp files from all base and DLC graphics RDA files
         for graphics_rda in rda_files["graphics"]:
-            if not self.extract_graphics_ifo(graphics_rda):
+            if not self.extract_graphics_metadata(graphics_rda):
                 success = False
 
-        # Extract icon files from patches RDA files
+        # Extract icon files and updated metadata (.ifo/.cfg/.prp) from sorted patch RDA files
         for patch_rda in rda_files["patches"]:
             if not self.extract_ui_icons(patch_rda):
+                success = False
+            if not self.extract_graphics_metadata(patch_rda):
                 success = False
 
         if success:
